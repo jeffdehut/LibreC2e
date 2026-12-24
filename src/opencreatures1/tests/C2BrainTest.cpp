@@ -3,6 +3,7 @@
 
 #include "common/io/FileReader.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <gtest/gtest.h>

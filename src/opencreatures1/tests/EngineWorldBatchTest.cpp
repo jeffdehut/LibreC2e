@@ -395,16 +395,16 @@ TEST_F(EngineWorldBatch, HitTestingPrefersRealControlsAndEnclosedObjects) {
     compound->functions_to_hotspots.fill(-1);
     compound->functions_to_hotspots[3] = 0; compound->hotspots[0] = Rect2i{20, 20, 10, 10};
     const auto enclosed = g_engine_context.objects->add<SimpleObject>();
-    auto* small = g_engine_context.objects->try_get(enclosed)->as_simple_object();
+    auto* inner = g_engine_context.objects->try_get(enclosed)->as_simple_object();
     gallery.texture_locations[0] = Rect2i{0, 0, 30, 30};
-    small->part = DullPart(gallery, 0, 110, 110, 100);
-    small->attr = ATTR_ACTIVATEABLE;
+    inner->part = DullPart(gallery, 0, 110, 110, 100);
+    inner->attr = ATTR_ACTIVATEABLE;
     EXPECT_EQ(find_object_under_pointer(125, 125, ATTR_ACTIVATEABLE), compound);
-    EXPECT_EQ(find_object_under_pointer(115, 115, ATTR_ACTIVATEABLE), small);
+    EXPECT_EQ(find_object_under_pointer(115, 115, ATTR_ACTIVATEABLE), inner);
     EXPECT_EQ(find_object_under_pointer(180, 180, ATTR_ACTIVATEABLE), compound);
     compound->functions_to_hotspots[3] = 200; // malformed hotspot is not an array index
     EXPECT_NO_THROW(compound->handle_left_click(25, 25));
-    EXPECT_EQ(find_object_under_pointer(125, 125, ATTR_ACTIVATEABLE), small);
+    EXPECT_EQ(find_object_under_pointer(125, 125, ATTR_ACTIVATEABLE), inner);
 }
 TEST_F(EngineWorldBatch, CreationAndPlacementFinishBeforeTheSchedulerCanInterrupt) {
     if (!get_backend()) set_backend(NullBackend::get_instance());

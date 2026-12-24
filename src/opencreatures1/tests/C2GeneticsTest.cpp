@@ -1,4 +1,6 @@
 #include "C2Genetics.h"
+#include "EngineContext.h"
+#include "PathManager.h"
 
 #include "common/io/FileReader.h"
 
@@ -248,6 +250,10 @@ TEST(C2History, RegisterBytes) { // 20 F1
 }
 
 TEST(C2History, AliveNeverBelowZero) { // 20 F6
+	// the counters are kept with the world, so they need a game folder (any will do)
+	const auto dir = std::filesystem::temp_directory_path() / "c2-history-alive-test";
+	std::filesystem::create_directories(dir);
+	g_engine_context.paths->set_main_directory(dir);
 	C2History::count(C2History::ALIVE, -C2History::counter(C2History::ALIVE));
 	C2History::count(C2History::ALIVE, -1);
 	EXPECT_EQ(C2History::counter(C2History::ALIVE), 0);

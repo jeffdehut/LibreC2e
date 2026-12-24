@@ -5,6 +5,7 @@
 #include "fileformats/MFCWriter.h"
 #include "fileformats/sfc/SFCFileV2.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <gtest/gtest.h>
