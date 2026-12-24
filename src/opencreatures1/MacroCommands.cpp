@@ -1545,6 +1545,7 @@ void Command_MCRT(MacroContext& ctx, Macro& m) {
 	// batch 6, Q1c).
 	ctx.instructions_left_this_tick++;
 	auto* targ = ctx.get_targ(m);
+	g_engine_context.pointer->let_go_without_drop(*targ);
 	targ->carrier = {};
 	targ->movement_status = MOVEMENT_FLOATING;
 	targ->limit = Rect2i{-100000, -100000, 200000, 200000};
@@ -1621,6 +1622,9 @@ void Command_IMPT(MacroContext& ctx, Macro& m) {
 	get_targ_creature(ctx, m, "IMPT")->importance = importance;
 }
 
+// how far above its stretched body a creature still reaches (one reaching-pose step)
+constexpr float TOUCH_REACH_ABOVE = 18;
+
 void Command_TOUC(MacroContext& ctx, Macro& m) {
 	// Reaches for the target point and waits until the reaching pose is done (spec Q11).
 	auto old_ip = m.ip - 4;
@@ -1652,6 +1656,19 @@ void Command_TOUC(MacroContext& ctx, Macro& m) {
 		creature->set_pose_number(pose);
 	}
 	if (creature->pose_reached()) {
+		// Not in the original, which takes anything above the creature, however high, as
+		// touched once it has stretched up ("telekinetic creatures"). As LibreCreatures has it
+		// (original-bugs.md row 93): once stretched, the object must come down to within one
+		// reaching step (18 px) of the top of the creature, or the reach fails as one below its
+		// feet does. A compound object counts by its main picture.
+		if (it->get_bbox().bottom() < creature->get_body_bbox().y - TOUCH_REACH_ABOVE) {
+			if (creature->brain) {
+				brain_clear_neuron(*creature->brain, LOBE_DECISION, static_cast<uint32_t>(creature->current_decision));
+			}
+			m.ip = old_ip;
+			m.destroy_as_soon_as_possible = true;
+			return;
+		}
 		ctx.read_command_separator(m);
 		return;
 	}
@@ -1801,6 +1818,7 @@ void Command_SLIM(MacroContext& ctx, Macro& m) {
 	// Makes TARG free (movs 0) and works out its room limits, by the same room lookup as
 	// everything else (batch 5, Q1). It isn't moved.
 	auto* targ = ctx.get_targ(m);
+	g_engine_context.pointer->let_go_without_drop(*targ);
 	targ->movement_status = MOVEMENT_AUTONOMOUS;
 	auto bbox = targ->get_bbox();
 	targ->limit = g_engine_context.map->limits_for(bbox.x, bbox.bottom(), targ->limit);
@@ -1897,6 +1915,7 @@ void Command_SYScolon(MacroContext& ctx, Macro& m) {
 		int32_t y = ctx.read_int(m);
 		ctx.read_command_separator(m);
 		g_engine_context.viewport->set_scroll_position(x, y);
+		g_engine_context.viewport->camera_moved_by_script = true;
 
 	} else if (subcommand == Token("camt")) {
 		// centre the camera on TARG
@@ -1906,6 +1925,7 @@ void Command_SYScolon(MacroContext& ctx, Macro& m) {
 		g_engine_context.viewport->set_scroll_position(
 			numeric_cast<int32_t>(bbox.x + bbox.width / 2) - camera.width / 2,
 			numeric_cast<int32_t>(bbox.y + bbox.height / 2) - camera.height / 2);
+		g_engine_context.viewport->camera_moved_by_script = true;
 
 	} else if (subcommand == Token("wtop")) {
 		// bring the game window to the front: the applets used this, nothing to do here

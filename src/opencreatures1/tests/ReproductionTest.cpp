@@ -912,3 +912,112 @@ TEST_F(BreedingData, BlackboardScriptTeachesAtSixtyAndPersistsAcrossReload) {
 	EXPECT_EQ(pupil->vocabulary[30].strength, 180u);
 	EXPECT_EQ(pupil->vocabulary[30].out, "carrot");
 }
+
+// --- LibreCreatures v1.3's fixes to the original game, on the shipped world ---
+#include "MacroContext.h"
+#include "objects/SimpleObject.h"
+#include "../../../third_party/librecreatures/C1ArtRepairs.h"
+#include "WorldCorrections.h"
+#include <iterator>
+
+namespace {
+// runs touc for a creature reaching for `it` until the reach succeeds (true) or fails (false)
+bool reach(Creature& c, Object& it) {
+	c.attention = it.uid;
+	c.update_target_point();
+	Macro m("touc,endm");
+	m.ownr = m.targ = c.uid;
+	for (int step = 0; step < 200; ++step) {
+		g_engine_context.macros->ctx.tick_macro(m);
+		if (m.destroy_as_soon_as_possible) return false;
+		if (m.ip > 0) return true;
+		c.step_pose();
+	}
+	ADD_FAILURE() << "the reach neither finished nor failed";
+	return false;
+}
+} // namespace
+
+TEST_F(BreedingData, CreaturesReachOnlyWhatComesDownToTheirStretchedHeight) {
+	// LibreCreatures row 93: a creature used to reach anything above it, however high
+	SimpleObject* lemon = nullptr;
+	for (auto* obj : *g_engine_context.objects) {
+		if (obj->family == 2 && obj->genus == 6 && obj->species == 4) lemon = obj->as_simple_object();
+	}
+	ASSERT_NE(lemon, nullptr);
+	const auto body = dad->get_body_bbox();
+	const auto size = lemon->get_bbox();
+	// just above its head: within one 18-pixel step of the stretched creature
+	lemon->set_position(dad->ground_x() - size.width / 2, body.y - size.height);
+	EXPECT_TRUE(reach(*dad, *lemon));
+	// far over its head
+	lemon->set_position(dad->ground_x() - size.width / 2, body.y - 300 - size.height);
+	dad->set_pose_number(0);
+	EXPECT_FALSE(reach(*dad, *lemon));
+}
+
+TEST_F(BreedingData, ShippedWorldLoadsWithLemonDropPlaneAndFixedScripts) {
+	// rows 97 and 108: on load a lemon lands on 499 when let go of, while those on the tree
+	// still draw where they were; the spinning top isn't left active
+	int lemons = 0;
+	for (auto* obj : *g_engine_context.objects) {
+		if (auto* lemon = obj->as_simple_object(); lemon && obj->family == 2 && obj->genus == 6 && obj->species == 4) {
+			++lemons;
+			EXPECT_EQ(lemon->z_order, DROPPED_LEMON_PLANE);
+			EXPECT_EQ(lemon->part.z_order(), 0);
+		}
+		if (obj->family == 2 && obj->genus == 13 && obj->species == 1) EXPECT_EQ(obj->actv, ACTV_INACTIVE);
+	}
+	EXPECT_GT(lemons, 0);
+	// the shower's timer now gives Hotness Decrease (37), not Hotness Increase (21)
+	EXPECT_NE(g_engine_context.scriptorium->get(2, 12, 1, 9).find(" 37 10 "), std::string::npos);
+	// and a lemon whose timer puts it back on the tree draws on plane 0 again
+	for (auto* obj : *g_engine_context.objects) {
+		if (auto* lemon = obj->as_simple_object(); lemon && obj->family == 2 && obj->genus == 6 && obj->species == 4) {
+			lemon->part.set_z_order(DROPPED_LEMON_PLANE);
+			return_lemon_to_tree_plane(*lemon);
+			EXPECT_EQ(lemon->part.z_order(), 0);
+			lemon->part.set_z_order(HAND_PLANE - 1); // held: left alone
+			return_lemon_to_tree_plane(*lemon);
+			EXPECT_EQ(lemon->part.z_order(), HAND_PLANE - 1);
+			break;
+		}
+	}
+}
+
+TEST_F(BreedingData, AngryHeadFramesLoseTheirBlackBoxAndTheSpinningTopIsRedrawn) {
+	// row 88's art defect: the stock A020.spr paints the angry frames' background black
+	{
+		FileReader in(data / "Images" / "A020.spr");
+		const auto frames = ReadSprFile(in);
+		ASSERT_GT(frames.size(), 25u);
+		EXPECT_TRUE(openc1::librecreatures::has_opaque_background(frames[12].data.data(), frames[12].width, frames[12].height));
+		EXPECT_FALSE(openc1::librecreatures::has_opaque_background(frames[11].data.data(), frames[11].width, frames[11].height));
+	}
+	// a body built from it has clean angry frames, and the head file isn't changed
+	g_engine_context.images->add_joined_spr_image("tangry", {"a020"}, "tangry", nullptr);
+	{
+		FileReader in(data / "Images" / "tangry.spr");
+		const auto frames = ReadSprFile(in);
+		for (int frame : openc1::librecreatures::ANGRY_HEAD_FRAMES) {
+			const auto& img = frames[static_cast<size_t>(frame)];
+			EXPECT_FALSE(openc1::librecreatures::has_opaque_background(img.data.data(), img.width, img.height)) << frame;
+		}
+	}
+	std::filesystem::remove(data / "Images" / "tangry.spr");
+	{
+		FileReader in(data / "Images" / "A020.spr");
+		const auto frames = ReadSprFile(in);
+		EXPECT_TRUE(openc1::librecreatures::has_opaque_background(frames[12].data.data(), frames[12].width, frames[12].height));
+	}
+	// row 107: the shipped stop.spr is redrawn, once; anything else is left alone
+	std::ifstream file(data / "Images" / "stop.spr", std::ios::binary);
+	std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+	const auto shipped = bytes;
+	ASSERT_TRUE(openc1::librecreatures::repair_spinning_top(bytes));
+	EXPECT_EQ(bytes.size(), shipped.size());
+	EXPECT_NE(bytes, shipped);
+	EXPECT_FALSE(openc1::librecreatures::repair_spinning_top(bytes));
+	EXPECT_TRUE(openc1::librecreatures::is_spinning_top_file("STOP"));
+	EXPECT_FALSE(openc1::librecreatures::is_spinning_top_file("stops"));
+}

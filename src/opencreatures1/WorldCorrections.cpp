@@ -1,7 +1,9 @@
 #include "WorldCorrections.h"
 #include "EngineContext.h"
 #include "Scriptorium.h"
+#include "MacroManager.h"
 #include "objects/ObjectManager.h"
+#include "objects/SimpleObject.h"
 #include "../../third_party/librecreatures/C1WorldScriptFixes.h"
 #include <optional>
 #include <string>
@@ -9,6 +11,13 @@
 
 namespace {
 using namespace openc1::librecreatures;
+
+bool is(const Object& obj, uint8_t family, uint8_t genus, uint8_t species) {
+    return obj.family == family && obj.genus == genus && obj.species == species;
+}
+
+// the timer the stock Lay Egg script (4 0 0 65) gives a new egg
+constexpr int32_t LAID_EGG_TIMER = 900;
 
 bool matches(const std::string& text, uint32_t length, uint64_t hash) {
     return text.size() == length && script_fingerprint(text) == hash;
@@ -53,7 +62,10 @@ void apply_world_corrections() {
             boat_compatible &= is_stock(i) || is_fixed(i);
         }
     }
-    bool drum_fixed = false;
+    // The drum (2 9 2, row 71) is saved active and its script never cleared that; a spinning
+    // top (2 13 1, row 108) may have been saved stuck spinning. Once the script is corrected
+    // (now, or in an earlier session) the object's active state is cleared too.
+    bool drum_fixed = false, top_fixed = false;
     std::vector<std::optional<std::string>> replacements(std::size(kStockScriptFixes));
     for (size_t i = 0; i < std::size(kStockScriptFixes); ++i) {
         const auto& fix = kStockScriptFixes[i];
@@ -61,7 +73,9 @@ void apply_world_corrections() {
         if (is_stock(i)) {
             replacements[i] = rebuild(fix, current);
         }
-        if (fix.family == 2 && (is_stock(i) || is_fixed(i))) drum_fixed = true;
+        const bool corrected = is_fixed(i) || (is_stock(i) && replacements[i]);
+        if (fix.family == 2 && fix.genus == 9 && fix.species == 2 && corrected) drum_fixed = true;
+        if (fix.family == 2 && fix.genus == 13 && fix.species == 1 && corrected) top_fixed = true;
     }
     // replaced only once every new script is built, since they're built from the old ones
     for (size_t i = 0; i < std::size(kStockScriptFixes); ++i) {
@@ -72,7 +86,29 @@ void apply_world_corrections() {
         }
     }
     for (auto* obj : *g_engine_context.objects) {
-        if (obj->family == 2 && obj->genus == 8 && obj->species == 15) obj->attr |= ATTR_INVISIBLE;
-        if (drum_fixed && obj->family == 2 && obj->genus == 9 && obj->species == 2) obj->actv = ACTV_INACTIVE;
+        if (is(*obj, 2, 8, 15)) obj->attr |= ATTR_INVISIBLE;
+        if (drum_fixed && is(*obj, 2, 9, 2)) obj->actv = ACTV_INACTIVE;
+        if (top_fixed && is(*obj, 2, 13, 1)) obj->actv = ACTV_INACTIVE;
+        // Row 97: a lemon whose drop would put it back on plane 0 lands on the dropped plane
+        // instead; a lemon on the tree keeps drawing where it is until it is first let go of.
+        if (auto* lemon = obj->as_simple_object(); lemon && is(*obj, 2, 6, 4) && lemon->z_order == 0) {
+            lemon->z_order = DROPPED_LEMON_PLANE;
+        }
+        // Row 98: an egg (2 5 2) that the stock Lay Egg script left without its timer never
+        // grows or hatches. Every script of the egg ends by setting the timer, so an egg still
+        // on its first picture, never picked up (obv2 0), with no timer and no script running
+        // can only be one of those. It gets the timer that script gives a new egg.
+        if (is(*obj, 2, 5, 2) && obj->tick_value == 0 && obj->timer_countdown == 0 && obj->obv2 == 0 &&
+            !g_engine_context.macros->has_macro_owned_by(obj->uid)) {
+            if (const auto* part = obj->get_part(0); part && part->pose() == 0) {
+                obj->tick_value = obj->timer_countdown = LAID_EGG_TIMER;
+            }
+        }
+    }
+}
+
+void return_lemon_to_tree_plane(SimpleObject& lemon) {
+    if (lemon.family == 2 && lemon.genus == 6 && lemon.species == 4 && lemon.part.z_order() == DROPPED_LEMON_PLANE) {
+        lemon.part.set_z_order(0);
     }
 }

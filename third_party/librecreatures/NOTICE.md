@@ -350,3 +350,55 @@ platform's event mapping and passenger plane rule, in Object.cpp, Lift.h and Lif
 - **tele.** It moves only creatures.
 - **Collisions.** A vehicle checks for them only at a new whole pixel, resting on the ground
   counts as a hit, and a hit drops its fraction of a pixel.
+
+## Upstream review, 2026-12-24: release v1.3
+
+Reviewed v1.3 (a57a1df), 185 commits after the pinned 907b864, which is now the reference.
+Rows 88 to 111 are new in original-bugs.md; rows 1 and 15 were only reworded. All ports
+below are in portable engine code, shared by the macOS, Windows and Linux builds; nothing Windows-specific (MFC, GDI, DirectSound, the kit pipes) was taken.
+
+Ported, source-informed:
+
+- Row 88, the black box behind the angry face: the stock A020.spr paints frames 12 and 25
+  on opaque black. `C1ArtRepairs.h` adapts `clear_opaque_black_background` and
+  `has_opaque_background` from src/c1/display/sprite_cache.cpp. ImageManager clears those
+  two frames of any head file before a creature's colours are applied, and a creature whose
+  saved sprite file still has the box is rebuilt from its body parts in memory on load.
+- Row 92 (the shower gives Hotness Decrease), row 98 (Lay Egg times the egg before placing
+  it) and row 108 (picking up the spinning top clears its active state): three more recipes
+  in `C1WorldScriptFixes.h`, regenerated from src/c1/scripting/stock_script_fixes.cpp.
+  Recipes copy only from the same object's scripts. WorldCorrections.cpp also clears the
+  top's active state once its script is corrected, and gives an egg left untimed by the
+  stock script (row 98) its 900-tick timer on load.
+- Row 93, reaching: `touc` fails once the creature has stretched up and the object is still
+  more than 18 pixels above its body (src/c1/creatures/skeleton.cpp). Upstream's two other
+  margins are not offered.
+- Row 97, the lemons: on load, a lemon whose drop would return it to plane 0 lands on plane
+  499. Its timer puts a lemon on that plane back on plane 0 (src/c1/objects/
+  stock_object_fixes.cpp).
+- Row 107, the spinning top's pictures: `C1ArtRepairs.h` carries upstream's list of changed
+  pixel values (LibreCreatures' own redrawing; none of the game's pixels) from
+  src/c1/display/spinning_top.cpp. ImageManager applies it in memory when stop.spr is
+  exactly the shipped file.
+- Row 111, `mcrt` and `slim` on what the hand holds: the hand lets go of it without a drop,
+  and it's drawn on its own plane again (PointerManager::let_go_without_drop).
+- our-bugs L85: `C1CobHeader.h` files a misread script under the game's full-number key
+  (filed_script, from src/kits/c1kitlib/include/c1kit/cob.hpp).
+- our-bugs L80: `sys: cmra` and `sys: camt` turn Track Norn off, as the original does.
+
+Already satisfied by this engine, so nothing was ported:
+
+- Rows 89, 90, 91: these came from LibreC2e (plane limit, landing at or below the middle,
+  centred grip).
+- Rows 94 and 95: the middle-button drag ends at a move without the button, and the hand and
+  what it holds are placed together every frame.
+- Rows 99, 100, 101, 102, 103, 104, 106: object commands check the object's real type, not
+  its family byte. `scor` and `new: part` refuse bad indexes. `say#` and `dde: cell` aren't
+  implemented, so they stop with a script error rather than reading memory.
+- Rows 105 and 109: a passenger's plane is reset every tick however it left a vehicle, and
+  `dpas` only lets out passengers the vehicle still carries.
+- Row 110: the whole view is redrawn every frame.
+- our-bugs L84: new installs use our whitespace-aware header parser. L56: a loaded world
+  never turns Track Norn on.
+
+As before, no C2 code takes any of this; the C2 engine needs separate validation.

@@ -9,6 +9,8 @@
 #include "common/backend/Backend.h"
 #include "common/io/FileReader.h"
 #include "common/io/FileWriter.h"
+#include "common/io/SpanReader.h"
+#include "../../third_party/librecreatures/C1ArtRepairs.h"
 #include "fileformats/ImageUtils.h"
 #include "fileformats/paletteFile.h"
 #include "fileformats/s16Image.h"
@@ -16,6 +18,8 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <set>
 #include <fmt/core.h>
 
@@ -147,6 +151,12 @@ const ImageGallery& ImageManager::get_image(std::string name, int32_t absolute_b
 	return m_cache[key];
 }
 
+// a Creatures 1 head part's sprite file: "a", then the sex and age digit, then two for the breed
+static bool is_head_part_file(const std::string& name) {
+	return name.size() == 4 && (name[0] == 'a' || name[0] == 'A') &&
+		std::all_of(name.begin() + 1, name.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
 MultiImage ImageManager::load_images(const GalleryOrigin& origin, std::vector<int32_t>& offsets) {
 	MultiImage images;
 	offsets.clear();
@@ -192,8 +202,20 @@ MultiImage ImageManager::load_images(const GalleryOrigin& origin, std::vector<in
 			throw Exception(fmt::format("Couldn't find image {:?}", name));
 		}
 		// TODO: faster to memory map file?
-		FileReader in(path);
-		auto data = ReadSprFileWithMetadata(in, origin.absolute_base, origin.image_count);
+		SprFileData data;
+		if (openc1::librecreatures::is_spinning_top_file(name)) {
+			// Not in the original: the spinning top's pictures, redrawn with even pixels in
+			// memory when the file is exactly the shipped one (LibreCreatures, original-bugs.md
+			// row 107). The file itself isn't changed.
+			std::ifstream file(path, std::ios::binary);
+			std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+			openc1::librecreatures::repair_spinning_top(bytes);
+			SpanReader in(std::span<const uint8_t>(bytes.data(), bytes.size()));
+			data = ReadSprFileWithMetadata(in, origin.absolute_base, origin.image_count);
+		} else {
+			FileReader in(path);
+			data = ReadSprFileWithMetadata(in, origin.absolute_base, origin.image_count);
+		}
 		for (auto& i : data.images) {
 			if (i.format == if_index8 && !i.palette) {
 				i.palette = m_default_palette;
@@ -212,7 +234,19 @@ MultiImage ImageManager::load_images(const GalleryOrigin& origin, std::vector<in
 			throw Exception(fmt::format("Couldn't find image {:?}", source));
 		}
 		FileReader in(path);
-		for (auto& img : ReadSprFile(in)) {
+		MultiImage frames = ReadSprFile(in);
+		if (is_head_part_file(source)) {
+			// Not in the original, which never shows the angry face: a head file that paints the
+			// angry frames' background opaque black (the stock A020.spr) has it cleared, before
+			// the creature's colours (LibreCreatures, original-bugs.md row 88; issue #23 there)
+			for (const int frame : openc1::librecreatures::ANGRY_HEAD_FRAMES) {
+				if (static_cast<size_t>(frame) < frames.size() && frames[static_cast<size_t>(frame)].format == if_index8) {
+					auto& img = frames[static_cast<size_t>(frame)];
+					openc1::librecreatures::clear_opaque_black_background(img.data.data(), img.width, img.height);
+				}
+			}
+		}
+		for (auto& img : frames) {
 			if (origin.remapped) {
 				for (size_t pixel = 0; pixel < img.data.size(); ++pixel) img.data[pixel] = origin.remap[img.data[pixel]];
 			}

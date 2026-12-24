@@ -23,6 +23,7 @@
 #include "fileformats/sfc/CBrain.h"
 #include "../../../third_party/librecreatures/C1WorldScriptFixes.h"
 #include "../../../third_party/librecreatures/C1CobAnalysis.h"
+#include "../../../third_party/librecreatures/C1CobHeader.h"
 #include "fileformats/sfc/Entity.h"
 #include "fileformats/sfc/SFCFile.h"
 #include <optional>
@@ -527,15 +528,28 @@ TEST_F(EngineWorldBatch, RemovingACobWithoutRemoverTakesOutItsScripts) {
 TEST_F(EngineWorldBatch, RemovalCleansMatchingHistoricalWhitespaceMisinstallationOnly) {
     cob("legacy.cob", 1, {"scrp 2 13 10  5,endm"}, {});
     cob("legacy.rcb", 0, {}, {"scrx 2 13 10  5,endm"});
-    // The original parser installed the double-space event 5 under event 101.
-    g_engine_context.scriptorium->add(2, 13, 10, 101, "endm");
+    // The original game reads the double space as a digit (event -155) and files the script by
+    // one key built from the full numbers: under 255 255 255 101 (LibreCreatures our-bugs L85).
+    g_engine_context.scriptorium->add(255, 255, 255, 101, "endm");
+    g_engine_context.scriptorium->add(2, 13, 10, 101, "endm"); // someone else's: left alone
     g_engine_context.scriptorium->add(2, 13, 10, 5, "endm");
     inject_cob("legacy.rcb");
-    EXPECT_EQ(g_engine_context.scriptorium->get(2, 13, 10, 101), "");
+    EXPECT_EQ(g_engine_context.scriptorium->get(255, 255, 255, 101), "");
+    EXPECT_EQ(g_engine_context.scriptorium->get(2, 13, 10, 101), "endm");
     EXPECT_EQ(g_engine_context.scriptorium->get(2, 13, 10, 5), "");
-    g_engine_context.scriptorium->add(2, 13, 10, 101, "custom,endm");
+    g_engine_context.scriptorium->add(255, 255, 255, 101, "custom,endm");
     inject_cob("legacy.rcb");
-    EXPECT_EQ(g_engine_context.scriptorium->get(2, 13, 10, 101), "custom,endm");
+    EXPECT_EQ(g_engine_context.scriptorium->get(255, 255, 255, 101), "custom,endm");
+}
+
+TEST_F(EngineWorldBatch, MisreadHeaderKeyCarriesLargeNumbersIntoTheFieldBefore) {
+    // L85: the game's key is family << 24 | genus << 16 | species << 8 | event
+    openc1::librecreatures::InstalledScript filed{};
+    ASSERT_TRUE(openc1::librecreatures::original_script_classifier("scrp 2 6 283 1,endm", filed));
+    EXPECT_EQ(filed.classifier.family, 2);
+    EXPECT_EQ(filed.classifier.genus, 7);
+    EXPECT_EQ(filed.classifier.species, 27);
+    EXPECT_EQ(filed.event, 1);
 }
 
 TEST_F(EngineWorldBatch, ScoreSaturationDoesNotWrapAtLargeSupportedCounts) {
@@ -1252,4 +1266,48 @@ TEST_F(EngineWorldBatch, BreedLibraryKeepsSameSlotBreedsApart) {
     BreedLibrary::remember("1ABC", {3, 3, 3, 3});
     EXPECT_FALSE(fs::exists(dir / "Unopened"));
     BreedLibrary::set_folder({});
+}
+
+TEST_F(EngineWorldBatch, ScriptThatMovesWhatTheHandHoldsMakesTheHandLetGo) {
+    // LibreCreatures row 111: MCRT (and SLIM) took a held object without telling the hand
+    for (const std::string command : {"mcrt 300 200", "slim"}) {
+        g_engine_context.reset();
+        g_engine_context.paths->set_main_directory(dir);
+        auto pointer = g_engine_context.objects->add<PointerTool>();
+        g_engine_context.pointer->m_pointer_tool = pointer;
+        auto* hand = g_engine_context.objects->try_get(pointer);
+        auto held = g_engine_context.objects->add<SimpleObject>();
+        auto* ball = g_engine_context.objects->try_get(held)->as_simple_object();
+        ball->z_order = 600;
+        ball->part = DullPart(ImageGallery{}, 0, 100, 100, 600);
+        ball->held_by_hand(*hand);
+        ASSERT_EQ(g_engine_context.pointer->m_carried_object, held);
+        ASSERT_TRUE(hand->attr & ATTR_INVISIBLE);
+        run(command + ",endm", held);
+        EXPECT_FALSE(g_engine_context.pointer->m_carried_object) << command;
+        EXPECT_FALSE(ball->carrier) << command;
+        EXPECT_FALSE(hand->attr & ATTR_INVISIBLE) << command;
+        EXPECT_EQ(ball->part.z_order(), 600) << command;
+    }
+}
+
+TEST_F(EngineWorldBatch, EggLeftWithoutItsTimerGetsItOnLoad) {
+    // LibreCreatures row 98: an egg the stock Lay Egg script left untimed never hatched
+    auto make_egg = [](int32_t obv2, int32_t timer) {
+        auto h = g_engine_context.objects->add<SimpleObject>();
+        auto* egg = g_engine_context.objects->try_get(h)->as_simple_object();
+        egg->family = 2; egg->genus = 5; egg->species = 2;
+        egg->part = DullPart(ImageGallery{}, 0, 0, 0, 2000);
+        egg->obv2 = obv2;
+        egg->tick_value = egg->timer_countdown = timer;
+        return egg;
+    };
+    auto* stranded = make_egg(0, 0);
+    auto* picked_up = make_egg(1, 0);
+    auto* timed = make_egg(0, 37);
+    apply_world_corrections();
+    EXPECT_EQ(stranded->tick_value, 900);
+    EXPECT_EQ(stranded->timer_countdown, 900);
+    EXPECT_EQ(picked_up->tick_value, 0);
+    EXPECT_EQ(timed->tick_value, 37);
 }

@@ -55,7 +55,16 @@ game from your files.
 - **Fixes for the original's bugs**, many of them from LibreCreatures. The classic layout
   keeps the original's behaviour wherever it isn't a bug.
 
-## Latest changes — 23 December 2026
+## Latest changes — 24 December 2026
+
+- **Creatures 1: fixes from LibreCreatures v1.3.** Norns no longer reach things far over
+  their heads. The shower cools a hot norn instead of heating it. Laid eggs can no longer
+  be left unable to hatch. A dropped lemon no longer vanishes behind the scenery. The
+  spinning top is drawn with even pixels, and picking it up no longer stops norns playing
+  with it. The black box behind some adult male heads' angry face is gone. The hand no
+  longer freezes when a script moves what it holds. See [`CHANGELOG.md`](CHANGELOG.md).
+
+## Changes — 23 December 2026
 
 - **Creatures 2 is playable**, in the classic layout (the original's own interface and
   kits) or the modern one. See [`CHANGELOG.md`](CHANGELOG.md).

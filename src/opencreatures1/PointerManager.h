@@ -30,6 +30,11 @@ class PointerManager {
 	ObjectHandle m_last_held;
 
 	void pick_up(ObjectHandle object, float object_x, float object_y);
+	// A script took what the hand holds (MCRT, SLIM): the hand lets go of it without a drop,
+	// as KILL makes it, and it is drawn on its own plane again. Not in the original, where the
+	// hand froze (LibreCreatures, original-bugs.md row 111). Nothing happens if the hand
+	// doesn't hold it.
+	void let_go_without_drop(Object& object);
 
 	// The hand's own animation scripts (events 50-54: activate 1, activate 2, deactivate,
 	// pick up, let go) run on the hand, using the script under the target's classifier if

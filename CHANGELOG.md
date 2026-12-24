@@ -1,5 +1,32 @@
 # Changes
 
+## 24 December 2026
+
+### Creatures 1
+
+Fixes for bugs in the original game, adapted from LibreCreatures v1.3 (its rows 88 to 111;
+see `third_party/librecreatures/NOTICE.md`). They're in the shared engine code, so they
+work the same on macOS, Windows and Linux.
+
+- Reaching: a norn gives up on an object more than one reach above its stretched body,
+  instead of taking anything overhead as touched.
+- The shower gives Hotness Decrease, as the game's other cooling remedy does, instead of
+  Hotness Increase.
+- The Lay Egg script sets the egg's timer before placing it, so the egg can't be left
+  unable to grow or hatch. An egg already stuck that way gets its timer when the world
+  loads.
+- The spinning top's pick-up script clears its active state, so norns can play with it
+  again. Its pictures are redrawn with even pixels, in memory, when `stop.spr` is the
+  shipped file.
+- A dropped lemon lands on a plane in front of the plants and scenery, instead of behind
+  them, out of sight. A lemon that grows back on the tree draws as before.
+- The angry face's black box (the stock `A020.spr`) is cleared. A creature saved with the
+  box is rebuilt when the world loads.
+- `mcrt` and `slim` make the hand let go of what they move, instead of freezing the hand.
+- `sys: cmra` and `sys: camt` turn Track Norn off, as in the original.
+- Removing a COB also removes copies that the original Object Injector filed under a
+  misread classifier, now worked out as the game does it.
+
 ## 23 December 2026
 
 ### Creatures 2

@@ -4083,6 +4083,11 @@ void track_norn_tick() {
 		c2_track_tick(c);
 		return;
 	}
+	if (viewport.camera_moved_by_script) {
+		// a script put the camera somewhere: Track Norn goes off, as in the original
+		viewport.camera_moved_by_script = false;
+		s_options.track_norn = false;
+	}
 	if (!s_options.track_norn || !c || c->movement_status == MOVEMENT_MOUSEDRIVEN) {
 		s_track_vx = s_track_vy = 0;
 		return;

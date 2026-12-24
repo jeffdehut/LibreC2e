@@ -27,6 +27,10 @@
 #include "fileformats/sfc/CBiochemistry.h"
 #include "fileformats/sfc/Creature.h"
 #include "fileformats/sfc/SimpleObject.h"
+#include "fileformats/sprImage.h"
+#include "PathManager.h"
+#include "common/io/FileReader.h"
+#include "../../../third_party/librecreatures/C1ArtRepairs.h"
 
 #include <algorithm>
 #include <cmath>
@@ -34,6 +38,29 @@
 #include <fmt/ranges.h>
 
 // Limbs in each chain, outwards from the body.
+// whether a creature's own sprite file still shows the angry head frames (the head's 12 and 25,
+// first in the file) on an opaque background
+static bool angry_face_has_background(const std::string& file) {
+	const auto path = g_engine_context.paths->find_path(PATH_TYPE_IMAGE, file + ".spr");
+	if (path.empty()) {
+		return false;
+	}
+	try {
+		FileReader in(path);
+		const auto frames = ReadSprFile(in);
+		for (const int frame : openc1::librecreatures::ANGRY_HEAD_FRAMES) {
+			if (static_cast<size_t>(frame) < frames.size()) {
+				const auto& img = frames[static_cast<size_t>(frame)];
+				if (img.format == if_index8 && openc1::librecreatures::has_opaque_background(img.data.data(), img.width, img.height)) {
+					return true;
+				}
+			}
+		}
+	} catch (const std::exception&) {
+	}
+	return false;
+}
+
 static std::vector<Limb*> chain_limbs(Limb* first) {
 	std::vector<Limb*> result;
 	for (Limb* l = first; l; l = l->next_limb.get()) {
@@ -604,7 +631,13 @@ void Creature::serialize(SFCContext& ctx, sfc::CreatureV1* crea) {
 		} catch (std::exception& e) {
 			fmt::print("WARN [SFCLoader] couldn't match creature {}'s sprites to body parts: {}\n", crea->moniker, e.what());
 		}
-		if (crea->gallery && !g_engine_context.images->has_spr_image(crea->gallery->filename)) {
+		// Not in the original: a sprite file written before the angry head frames were repaired
+		// still has their opaque black background, in whatever dark colour the creature's
+		// pigments gave it; it's rebuilt from the body parts too (LibreCreatures row 88)
+		const bool stale_angry_face = crea->gallery && !parts.empty() &&
+			g_engine_context.images->has_spr_image(crea->gallery->filename) &&
+			angry_face_has_background(crea->gallery->filename);
+		if (crea->gallery && (stale_angry_face || !g_engine_context.images->has_spr_image(crea->gallery->filename))) {
 			if (parts.empty()) {
 				throw Exception(fmt::format("Creature {} has no sprite file and its body parts couldn't be worked out", crea->moniker));
 			}

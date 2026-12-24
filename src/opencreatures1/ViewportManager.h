@@ -36,6 +36,9 @@ class ViewportManager {
 	const Rect2f& get_screen_dest_rect() const;
 
 	void set_scroll_position(int32_t scrollx, int32_t scrolly);
+	// set when a Creatures 1 script moves the camera (SYS: CMRA, SYS: CAMT), which turns Track
+	// Norn off as in the original (LibreCreatures our-bugs L80); the interface clears it
+	bool camera_moved_by_script = false;
 	// centres the view on a world point, gliding there when smooth scrolling is on
 	// (always_glide: glide within a screen even with smooth scrolling off, as Creatures 2's Goto)
 	void centre_on(float x, float y, bool always_glide = false);

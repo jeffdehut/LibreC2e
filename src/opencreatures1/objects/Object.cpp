@@ -1,5 +1,6 @@
 #include "Recording.h"
 #include "Object.h"
+#include "WorldCorrections.h"
 
 #include "C2Scripts.h"
 #include "C2World.h"
@@ -858,6 +859,9 @@ void Object::tick() {
 	if (tick_value > 0) {
 		if (--timer_countdown < 1) {
 			timer_countdown = tick_value;
+			if (auto* simple = as_simple_object(); simple && !is_c2()) {
+				return_lemon_to_tree_plane(*simple); // LibreCreatures, original-bugs.md row 97
+			}
 			g_engine_context.macros->queue_script(this, this, SCRIPT_TIMER);
 		}
 	}

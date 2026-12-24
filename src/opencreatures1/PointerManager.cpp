@@ -150,6 +150,27 @@ void PointerManager::restore_hold() {
 	}
 }
 
+void PointerManager::let_go_without_drop(Object& object) {
+	if (m_carried_object != object.uid) {
+		return;
+	}
+	m_carried_object = {};
+	if (auto* hand = g_engine_context.objects->try_get(m_pointer_tool)) {
+		hand->attr = static_cast<uint8_t>(hand->attr & ~ATTR_INVISIBLE);
+		if (object.carrier == hand->uid) {
+			object.carrier = {};
+		}
+	}
+	if (auto* creature = object.as_creature()) {
+		creature->z_order = creature->saved_z_order;
+		if (creature->body) {
+			creature->reposition();
+		}
+	} else if (auto* simple = object.as_simple_object()) {
+		simple->part.set_z_order(simple->z_order);
+	}
+}
+
 void PointerManager::pick_up(ObjectHandle object, float object_x, float object_y) {
 	m_carried_object = object;
 	m_carried_offset_x = object_x - g_engine_context.viewport->window_x_to_world_x(m_screenx);
