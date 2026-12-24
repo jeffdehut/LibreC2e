@@ -268,7 +268,7 @@ TEST(Recording, ConverterUpgradesLegacyAndUnfinishedWithoutChangingSource) {
         auto output=source.path;output+=".compact.c1rec";std::filesystem::remove(output);
         const auto stats=Recording::convert_copy(source.path,output);
         EXPECT_EQ(std::filesystem::file_size(source.path),before);EXPECT_EQ(stats.pictures,2u);
-        Recording::Player copy(output);EXPECT_EQ(copy.first_tick(),10u);EXPECT_EQ(copy.last_tick(),11u);EXPECT_EQ(copy.world_at(11),(Bytes{1,2,3}));
+        { Recording::Player copy(output);EXPECT_EQ(copy.first_tick(),10u);EXPECT_EQ(copy.last_tick(),11u);EXPECT_EQ(copy.world_at(11),(Bytes{1,2,3})); } // closed before removing (Windows)
         EXPECT_THROW(Recording::convert_copy(source.path,output),std::exception);
         EXPECT_THROW(Recording::convert_copy(source.path,source.path),std::exception);
         std::filesystem::remove(output);
@@ -292,9 +292,12 @@ TEST(Recording, ConverterPreservesEmbeddedLegacySpritePixels) {
         asset.insert(asset.end(),{21,42,63,0,0,0,0});
         source.chunk("ASET",10,asset);source.view(10);source.finish();
         auto output=source.path;output+=".compact.c1rec";std::filesystem::remove(output);
-        Recording::convert_copy(source.path,output);Recording::Player copy(output);
-        ASSERT_EQ(copy.assets().size(),1u);ASSERT_EQ(copy.assets()[0].images.size(),1u);
-        EXPECT_EQ(copy.assets()[0].images[0].data[0],21);EXPECT_EQ(copy.assets()[0].images[0].data[2],63);
+        Recording::convert_copy(source.path,output);
+        { // the player is closed before the file is removed (Windows)
+            Recording::Player copy(output);
+            ASSERT_EQ(copy.assets().size(),1u);ASSERT_EQ(copy.assets()[0].images.size(),1u);
+            EXPECT_EQ(copy.assets()[0].images[0].data[0],21);EXPECT_EQ(copy.assets()[0].images[0].data[2],63);
+        }
         std::filesystem::remove(output);
     }
 }

@@ -1136,7 +1136,7 @@ TEST_F(EngineWorldBatch, BreedLibraryKeepsSameSlotBreedsApart) {
     ASSERT_EQ(breeds.size(), 1u);
     const int32_t game = breeds[0];
     EXPECT_EQ(BreedLibrary::slot(game), 3);
-    EXPECT_TRUE(fs::exists(dir / "Breeds" / ("Slot 3 " + BreedLibrary::key(game)) / "Body Data" / "A403.att"));
+    EXPECT_TRUE(fs::exists(dir / "Breeds" / ("Slot 3 " + BreedLibrary::key(game)) / "Body Data" / "a403.att")); // the library keeps names in lower case
     EXPECT_TRUE(fs::exists(dir / "Images" / "A403.spr")); // copied, not moved
     EXPECT_FALSE(BreedLibrary::poll(true)); // nothing new
 
