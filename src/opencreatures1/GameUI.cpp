@@ -1,5 +1,16 @@
 #include "common/SessionProfile.h"
 #include "GameUI.h"
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#endif
+#include "C2Music.h"
+#include "C2Creatures.h"
+#include "C2Export.h"
+#include "C2Fixes.h"
+#include "C2Scripts.h"
+#include "C2World.h"
+#include "fileformats/sfc/SFCFileV2.h"
+#include "GameVersion.h"
 #include "GameText.h"
 #include "CobInjector.h"
 #include "sdlbackend/SDLBackend.h"
@@ -19,6 +30,7 @@
 #include "PhotoAlbum.h"
 #include "SaveAndShare.h"
 #include "UIImages.h"
+#include "ImageManager.h"
 #include "UIArt.h"
 #include "UIStyle.h"
 #include "UIText.h"
@@ -44,6 +56,7 @@
 
 #include <SDL3/SDL.h>
 #include <algorithm>
+#include <span>
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
@@ -59,6 +72,8 @@
 
 namespace fs = std::filesystem;
 
+void forget_game_folder(); // main.cpp
+
 namespace GameUI {
 
 #ifdef OPENC1_LOCAL_FEATURES
@@ -68,6 +83,9 @@ void local_frame();
 namespace {
 bool s_hand_typing = false; // typing straight to the Norns (see type_into_hand)
 bool s_touch_typing_requested = false; // a double tap on the world (touch screens)
+// A Creatures 2 word counts as known in the Teach tray from this confidence: the level below which
+// a creature still asks "what dis?" about what it looks at (C2-LANG-032)
+constexpr int32_t C2_KNOWN_CONFIDENCE = 160;
 // the modern bar's trays (draw_modern_bar)
 enum class Tray { None, Give, Heal, Teach };
 Tray s_tray = Tray::None;
@@ -102,6 +120,7 @@ bool s_show_add_place = false;
 bool s_show_remove_place = false;
 bool s_show_open = false;
 bool s_show_save_as = false;
+bool s_show_c2_rules = false;
 bool s_show_new = false;
 std::string s_message; // a message box's text, shown while not empty
 
@@ -111,6 +130,9 @@ size_t s_tip_index = 0;
 char s_sentence[64] = "";
 std::string s_last_sentence;
 double s_which_is_my_norn_until = 0;
+uint64_t s_locator_generation = 0;
+// Creatures 2's Norn Indicator: a halo over the selected creature, toggled (C2-UI-067)
+bool s_c2_halo = false;
 
 // the status bar's health, refreshed every 100 ticks (Q1)
 constexpr uint32_t HEALTH_REFRESH_TICKS = 100;
@@ -155,6 +177,8 @@ std::string creature_label(const Creature& c) {
 
 void select_creature(Creature& c) {
 	g_engine_context.world->current_norn = c.uid;
+	s_which_is_my_norn_until = ImGui::GetTime() + 4.5;
+	s_locator_generation = g_engine_context.generation();
 	auto b = c.get_bbox();
 	g_engine_context.viewport->centre_on(b.x + b.width / 2, b.y + b.height / 2);
 }
@@ -183,6 +207,8 @@ void update_hand_thought(const std::string& text) {
 	cloud->text = text.substr(0, BUBBLE_MAX_TEXT);
 	tool->text = cloud->text;
 }
+
+bool c2_say_allowed();
 
 void say(const std::string& sentence) {
 	// the hand's words appear in a bubble and every creature that can hear the hand hears
@@ -213,6 +239,11 @@ void say(const std::string& sentence) {
 
 void instant_verb_vocabulary() {
 	if (auto* c = selected_creature(); c && !c->dead) {
+		if (is_c2()) {
+			C2Creatures::teach_everything(*c); // the "instantly teach" command (C2-LANG-044)
+			show_message(fmt::format("{} knows all the words now.", c->history_name));
+			return;
+		}
 		const auto count = c->learn_action_words();
 		show_message(fmt::format("{} learned {} action words, including push, pull, get and drop.",
 			c->history_name.empty() || c->history_name == "<Un Named>" ? c->moniker : c->history_name, count));
@@ -331,6 +362,18 @@ int norn_count() {
 }
 
 bool can_import() {
+	if (is_c2()) {
+		// the game itself checks no limit (C2-EXP-021, C2-EXP-027); the classic menu item is
+		// enabled while the game runs and holds at most two thirds of the 16 Norns (C2-UI-013)
+		if (!s_options.classic_layout) {
+			return true;
+		}
+		int creatures = 0;
+		for (auto* obj : *g_engine_context.objects) {
+			creatures += obj->as_creature() ? 1 : 0;
+		}
+		return !paused() && creatures <= 16 * 2 / 3;
+	}
 	return !s_options.classic_layout || (!paused() && norn_count() < 8);
 }
 
@@ -383,6 +426,19 @@ void import_files(const std::vector<std::string>& paths, float x, float y) {
 }
 
 void choose_import_files() {
+	if (is_c2()) {
+		// Creatures 2: a plain Open dialog, "Import Creature" (C2-EXP-020), the creature put by
+		// the incubator (C2-EXP-024)
+		FileDialogs::open("Import Creature", EXP_FILTERS, s_options.classic_layout ? "" : creature_folder(), !s_options.classic_layout, [](const std::vector<std::string>& paths) {
+			if (s_options.classic_layout) {
+				import_files(paths, C2Export::IMPORT_X, C2Export::IMPORT_Y);
+			} else {
+				auto [x, y] = view_centre();
+				import_files(paths, x, y);
+			}
+		});
+		return;
+	}
 	if (s_options.classic_layout) {
 		FileDialogs::open(GameText::line(GameText::Original{24, 0xbb117b3dc5b3f00dull}, "Import creatures or objects"), EXP_FILTERS, "", false, [](const std::vector<std::string>& paths) {
 			import_files(paths, ORIGINAL_IMPORT_X, ORIGINAL_IMPORT_Y);
@@ -434,10 +490,11 @@ void choose_import_egg() {
 
 void choose_export_file(Creature& c) {
 	const bool classic = s_options.classic_layout;
-	const std::string name = classic ? "Creature.exp" : export_file_name(c) + ".exp";
+	// Creatures 2 suggests the creature's name, or Creature.exp while it's unnamed (C2-EXP-003)
+	const std::string name = is_c2() ? (c.history_name == "<UnNamed>" ? (classic ? "Creature" : c.moniker) : export_file_name(c)) + ".exp" : classic ? "Creature.exp" : export_file_name(c) + ".exp";
 	const ObjectHandle who = c.uid;
 	const auto generation = g_engine_context.generation();
-	FileDialogs::save(classic ? "Export current creature" : "Export Creature", EXP_FILTERS, (std::filesystem::path(creature_folder()) / name).string(), [who, generation](const std::vector<std::string>& paths) {
+	FileDialogs::save(is_c2() ? "Export Current Creature" : classic ? "Export current creature" : "Export Creature", EXP_FILTERS, (std::filesystem::path(creature_folder()) / name).string(), [who, generation](const std::vector<std::string>& paths) {
 		if (generation != g_engine_context.generation()) return;
 		auto* obj = g_engine_context.objects->try_get(who);
 		auto* creature = obj ? obj->as_creature() : nullptr;
@@ -664,6 +721,120 @@ void handle_dropped_files() {
 				std::fflush(stdout);
 			}
 			++step;
+		}
+	}
+	// debugging: OPENC2_TEST_DIALOGS=about,tip,addplace,removeplace opens those after 3 s
+	if (const char* dialogs = std::getenv("OPENC2_TEST_DIALOGS")) {
+		static bool done = false;
+		if (!done && ImGui::GetTime() > 3) {
+			done = true;
+			const std::string list = dialogs;
+			s_options.classic_layout = list.find("classic") != std::string::npos;
+			s_c2_halo = list.find("halo") != std::string::npos;
+			s_show_about = list.find("about") != std::string::npos;
+			s_show_tip = list.find("tip") != std::string::npos;
+			s_show_add_place = list.find("addplace") != std::string::npos;
+			s_show_remove_place = list.find("removeplace") != std::string::npos;
+		}
+	}
+	// debugging: OPENC2_TEST_OPEN_KIT=<kit button name, or several with commas> opens those kits after 3 s
+	if (const char* kits = std::getenv("OPENC2_TEST_OPEN_KIT")) {
+		static bool done = false;
+		if (!done && ImGui::GetTime() > 3) {
+			done = true;
+			std::string list = kits;
+			size_t at = 0;
+			while (at <= list.size()) {
+				const size_t comma = list.find(',', at);
+				Kits::open_or_raise(list.substr(at, comma == std::string::npos ? std::string::npos : comma - at));
+				if (comma == std::string::npos) break;
+				at = comma + 1;
+			}
+		}
+	}
+	// debugging: OPENC2_TEST_LCLICK=<seconds> sends a real left click at the centre of the window then
+	if (const char* at = std::getenv("OPENC2_TEST_LCLICK")) {
+		static bool done = false;
+		if (!done && ImGui::GetTime() > std::atof(at)) {
+			done = true;
+			int count = 0, ww = 0, wh = 0;
+			SDL_Window** windows = SDL_GetWindows(&count);
+			SDL_Window* window = windows && count > 0 ? windows[0] : nullptr;
+			const SDL_WindowID id = window ? SDL_GetWindowID(window) : 0;
+			SDL_free(windows);
+			SDL_GetWindowSize(window, &ww, &wh);
+			for (bool down : {true, false}) {
+				SDL_Event e{};
+				e.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+				e.button.windowID = id;
+				e.button.button = SDL_BUTTON_LEFT;
+				e.button.down = down;
+				e.button.clicks = 1;
+				e.button.x = static_cast<float>(ww) / 2;
+				e.button.y = static_cast<float>(wh) / 2;
+				SDL_PushEvent(&e);
+			}
+			fmt::print("TEST [LClick] clicked the middle of the window\n");
+		}
+	}
+	// debugging: OPENC2_TEST_FLICK=<pixels per second> has the hand pick up a food object with
+	// gravity, sweep the mouse right at that speed for a third of a second with real mouse events,
+	// let go mid-sweep with the right button, and log the object's flight (the hand's throw)
+	if (const char* flick = std::getenv("OPENC2_TEST_FLICK")) {
+		static int stage = 0;
+		static double started = 0;
+		static ObjectHandle food;
+		const double now = ImGui::GetTime();
+		int count = 0;
+		SDL_Window** windows = SDL_GetWindows(&count);
+		const SDL_WindowID id = windows && count > 0 ? SDL_GetWindowID(windows[0]) : 0;
+		SDL_free(windows);
+		auto* hand = g_engine_context.objects->try_get(g_engine_context.pointer->m_pointer_tool);
+		const float speed = static_cast<float>(std::atof(flick));
+		if (stage == 0 && now > 4 && hand) {
+			s_show_tip = false;
+			for (auto* o : *g_engine_context.objects) {
+				if (o->family == 2 && o->genus == 6 && (o->attr & 128) && !(o->attr & 32) && !o->carrier && o->movement_status == MOVEMENT_AUTONOMOUS) {
+					food = o->uid;
+					break;
+				}
+			}
+			if (auto* f = g_engine_context.objects->try_get(food)) {
+				const auto b = f->get_bbox();
+				g_engine_context.viewport->centre_on(b.x, b.y - 150);
+			}
+			stage = 1;
+			started = now;
+		} else if (stage == 1 && now > started + 0.5) {
+			g_engine_context.messages->hand_message(hand->uid, food, MESSAGE_PICKUP);
+			stage = 2;
+			started = now;
+		} else if (stage == 2) {
+			const double t = now - started;
+			SDL_Event e{};
+			e.type = SDL_EVENT_MOUSE_MOTION;
+			e.motion.windowID = id;
+			e.motion.x = 200 + static_cast<float>(t * speed);
+			e.motion.y = 200;
+			SDL_PushEvent(&e);
+			if (t > 0.33) {
+				SDL_Event b{};
+				b.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+				b.button.windowID = id;
+				b.button.button = SDL_BUTTON_RIGHT;
+				b.button.down = true;
+				b.button.x = e.motion.x;
+				b.button.y = 200;
+				SDL_PushEvent(&b);
+				stage = 3;
+				started = now;
+			}
+		} else if (stage == 3 && now < started + 4) {
+			if (auto* f = g_engine_context.objects->try_get(food)) {
+				const auto b = f->get_bbox();
+				fmt::print("TEST [Flick] {:.2f}s at {:.0f},{:.0f} carried {} movs {} vel {} {} attr {}\n", now - started, b.x, b.y, static_cast<bool>(g_engine_context.objects->try_get(f->carrier)),
+					static_cast<int>(f->movement_status), C2World::record(*f).velocity_x, C2World::record(*f).velocity_y, static_cast<int>(f->attr));
+			}
 		}
 	}
 	// debugging: OPENCREATURES1_TEST_CAMERA=1 sends, half a second apart, a middle-button drag,
@@ -1072,6 +1243,34 @@ void handle_drag_out() {
 
 // the Testing menu's items: the classic menu bar's Testing menu, and the modern Settings window
 void draw_testing_items() {
+	if (is_c2()) {
+		// Creatures 2's own (C2-UI-016's Testing menu)
+		for (const int sex : {1, 2}) {
+			if (ImGui::MenuItem(sex == 1 ? "Create a male norn" : "Create a female norn")) {
+				const auto& view = g_engine_context.viewport->get_main_camera_rect();
+				C2Scripts::run_text(fmt::format("inst,new: gene tokn norn tokn norn var0,new: crea var0 {},mvto {} {},drea 1,endm", sex, static_cast<int>(view.x + view.width / 2), static_cast<int>(view.y + view.height / 2)), nullptr);
+			}
+		}
+		auto* c = selected_creature();
+		if (ImGui::MenuItem("Force Ageing", nullptr, false, c && !c->dead && c->age < 7)) {
+			C2Creatures::force_ageing(*c);
+		}
+		if (ImGui::MenuItem("Infect current norn", nullptr, false, c && !c->dead)) {
+			C2Creatures::infect(*c);
+		}
+		if (ImGui::MenuItem("Euthanasia", nullptr, false, c && !c->dead)) {
+			C2Creatures::euthanase(*c);
+		}
+		ImGui::Separator();
+		// the power-up flags of the kit buttons and features (C2-UI-012)
+		if (ImGui::MenuItem(GameText::line(GameText::Original{31, 0x11b97abfd178c62cull}, "Unlock every power-up").c_str())) {
+			C2World::activate_game_states();
+		}
+		ImGui::Separator();
+		ImGui::MenuItem("Show script errors", nullptr, &s_options.show_script_errors);
+		ImGui::MenuItem("Debug console", "F12", &s_show_debug_console);
+		return;
+	}
 		if (ImGui::MenuItem("Create a male norn")) {
 		create_test_norn(1);
 	}
@@ -1277,7 +1476,132 @@ float draw_world_plaque() {
 	return pos.x + size.x;
 }
 
+// Creatures 2's menu bar (C2-UI-010 to 018): File, View, Camera, Tools, Creatures, Help, with the
+// developer menus World and Testing only when the developer setting is on (C2-UI-011, 090)
+void draw_c2_menu_bar() {
+	if (!ImGui::BeginMainMenuBar()) {
+		return;
+	}
+	if (ImGui::BeginMenu("File")) {
+		if (ImGui::MenuItem(GameText::line(GameText::Original{26, 0x58d047bb77f6ad58ull}, "Export Creature...").c_str(), nullptr, false, can_export(selected_creature()))) {
+			choose_export_file(*selected_creature());
+		}
+		if (ImGui::MenuItem("Import Creature...", nullptr, false, can_import() && !s_paused)) {
+			choose_import_files();
+		}
+		ImGui::Separator();
+		static bool music = C2Music::setting(0) > 0;
+		if (ImGui::MenuItem("Ambient Music", nullptr, &music)) {
+			C2Music::set_setting(0, music ? 255 : 0);
+		}
+		ImGui::Separator();
+		if (ImGui::MenuItem("Choose Another Game...")) {
+			forget_game_folder();
+			s_message = "The next time you start, you'll be asked which game to play: choose your Creatures 1 or Creatures 2 folder.";
+		}
+		if (ImGui::MenuItem("Exit") && save_world_now()) { // the original saves the world on leaving
+			s_quit = true;
+		}
+		ImGui::EndMenu();
+	}
+	if (s_options.developer_menus && ImGui::BeginMenu("World")) {
+		if (ImGui::MenuItem("New...")) {
+			s_show_new = true;
+		}
+		if (ImGui::MenuItem("Open...")) {
+			s_show_open = true;
+		}
+		if (ImGui::MenuItem("Save the world")) {
+			save_world_now();
+		}
+		if (ImGui::MenuItem("Save As...")) {
+			s_show_save_as = true;
+		}
+		ImGui::EndMenu();
+	}
+	if (s_options.developer_menus && ImGui::BeginMenu("Testing")) {
+		draw_testing_items();
+		ImGui::EndMenu();
+	}
+	if (ImGui::BeginMenu("View")) {
+		ImGui::MenuItem("Creature's View", nullptr, &s_options.creatures_view, selected_creature() && !selected_creature()->dead && !s_paused);
+		ImGui::Separator();
+		if (ImGui::BeginMenu("Toolbars")) {
+			ImGui::MenuItem("Standard", "F7", &s_options.standard_bar);
+			ImGui::MenuItem("Pointer", "F8", &s_options.pointer_bar);
+			ImGui::MenuItem("Applets", "F9", &s_options.applets_bar);
+			ImGui::MenuItem("Favourites", "F10", &s_options.favourites_bar);
+			ImGui::Separator();
+			ImGui::MenuItem("Text Labels", nullptr, &s_options.text_labels);
+			ImGui::EndMenu();
+		}
+		ImGui::MenuItem("Status Bar", "F11", &s_options.show_status_bar);
+		ImGui::Separator();
+		// ours: back to the modern interface, and the settings
+		ImGui::MenuItem("Classic Interface", nullptr, &s_options.classic_layout);
+		if (ImGui::MenuItem("Preferences...")) {
+			s_show_preferences = true;
+		}
+		ImGui::EndMenu();
+	}
+	if (ImGui::BeginMenu("Camera")) {
+		ImGui::MenuItem("Track Norn", nullptr, &s_options.track_norn);
+		if (ImGui::MenuItem("Norn Indicator", nullptr, s_c2_halo, selected_creature() != nullptr)) {
+			s_c2_halo = !s_c2_halo;
+		}
+		ImGui::MenuItem("Smooth Scrolling", nullptr, &g_engine_context.viewport->smooth_scrolling);
+		ImGui::Separator();
+		if (ImGui::MenuItem("Add Favourite Place...")) {
+			s_show_add_place = true;
+		}
+		if (ImGui::MenuItem(GameText::line(GameText::Original{25, 0xc996053fcc79eb5aull}, "Delete a Favourite Place...").c_str())) {
+			s_show_remove_place = true;
+		}
+		ImGui::EndMenu();
+	}
+	if (ImGui::BeginMenu("Tools")) {
+		Kits::draw_menu_items();
+		ImGui::EndMenu();
+	}
+	if (ImGui::BeginMenu("Creatures")) {
+		// the living, hatched creatures, each with its name and sex (C2-UI-016)
+		bool any = false;
+		for (auto* obj : *g_engine_context.objects) {
+			if (auto* c = obj->as_creature(); c && !c->dead) {
+				any = true;
+				ImGui::PushID(c);
+				if (ImGui::MenuItem(creature_label(*c).c_str())) {
+					select_creature(*c);
+				}
+				ImGui::PopID();
+			}
+		}
+		if (!any) {
+			ImGui::MenuItem("None Available", nullptr, false, false);
+		}
+		ImGui::EndMenu();
+	}
+	if (ImGui::BeginMenu("Help")) {
+		if (ImGui::MenuItem("Help Topics", "F1")) {
+			s_show_help = true;
+		}
+		if (ImGui::MenuItem("Tip of the Day...")) {
+			open_tip();
+		}
+		ImGui::Separator();
+		if (ImGui::MenuItem("About Creatures 2...")) {
+			s_show_about = true;
+		}
+		ImGui::EndMenu();
+	}
+	ImGui::EndMainMenuBar();
+}
+
 void draw_menu_bar() {
+	if (is_c2() && s_options.classic_layout) {
+		draw_c2_menu_bar();
+		return;
+	}
 	if (!ImGui::BeginMainMenuBar()) {
 		return;
 	}
@@ -1305,6 +1629,10 @@ void draw_menu_bar() {
 		}
 		ImGui::SetItemTooltip("%s", GameText::line(GameText::Original{39, 0x717ba15bee037542ull}, "Import a creature from a file").c_str());
 		ImGui::Separator();
+		if (ImGui::MenuItem("Choose Another Game...")) {
+			forget_game_folder();
+			s_message = "The next time you start, you'll be asked which game to play: choose your Creatures 1 or Creatures 2 folder.";
+		}
 		if (ImGui::MenuItem(session_profile().empty() ? "Save and quit" : "Save and return to game/world selection") && save_world_now()) {
 			s_quit = true;
 		}
@@ -1322,6 +1650,9 @@ void draw_menu_bar() {
 		}
 		if (ImGui::MenuItem("Save game as...")) {
 			s_show_save_as = true;
+		}
+		if (is_c2() && ImGui::MenuItem("Creatures 2 Rules...")) {
+			s_show_c2_rules = true;
 		}
 		ImGui::Separator();
 		ImGui::MenuItem("Infinite scroll", nullptr, &g_engine_context.viewport->infinite_scroll);
@@ -1364,9 +1695,9 @@ void draw_menu_bar() {
 		{
 			ImGui::MenuItem("Track Norn", nullptr, &s_options.track_norn);
 			ImGui::MenuItem("Smooth Scrolling", nullptr, &g_engine_context.viewport->smooth_scrolling);
+			ImGui::MenuItem("Smooth Motion", nullptr, &g_engine_context.viewport->smooth_motion);
 			if (ImGui::MenuItem("Which is my norn?", nullptr, false, selected_creature() != nullptr)) {
 				select_creature(*selected_creature());
-				s_which_is_my_norn_until = ImGui::GetTime() + 3;
 			}
 			ImGui::Separator();
 			if (ImGui::MenuItem(GameText::line(GameText::Original{26, 0x21bd9c27ffe01939ull}, "Add This View to Favourites...").c_str())) {
@@ -1406,6 +1737,10 @@ void draw_menu_bar() {
 		if (!any) {
 			ImGui::MenuItem("None available", nullptr, false, false);
 		}
+		if (is_c2()) {
+			ImGui::Separator();
+			ImGui::MenuItem("Push Hand", nullptr, &g_engine_context.pointer->m_push_hand);
+		}
 		ImGui::EndMenu();
 	}
 	if (ImGui::BeginMenu("Help")) {
@@ -1431,7 +1766,199 @@ void draw_menu_bar() {
 
 // starts a new toolbar row when the next item of this width wouldn't fit
 
+void next_creature(int direction);
+
+// Creatures 2's four toolbars (C2-UI-020, C2-UI-023, C2-UI-035): Standard, Pointer, Applets and
+// Favourites, each shown or hidden alone, with the 16 x 16 pictures of the player's own
+// creatures2.exe (bitmaps 128, 151, 226 and 150) and the text labels when that's on.
+float draw_c2_toolbars(float top) {
+	const bool any = s_options.standard_bar || s_options.pointer_bar || s_options.applets_bar || s_options.favourites_bar;
+	if (!s_options.show_toolbar || !any) {
+		return 0;
+	}
+	ImGui::SetNextWindowPos(ImVec2(0, top));
+	ImGui::SetNextWindowSize(ImVec2(ImGui::GetIO().DisplaySize.x, 0));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+	float height = 0;
+	if (ImGui::Begin("Toolbar", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing)) {
+		bool first = true;
+		float pending = 1; // the gap before the next control: 10 between groups, 16 between bars
+		const float size = 16 * UIStyle::scale();
+		auto next = [&](float gap, float width = 0) {
+			const float want = std::max(gap, pending);
+			// on the same row unless it would run past the window's edge
+			if (!first && ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x - ImGui::GetItemRectMax().x > want + (width > 0 ? width : size + 8)) {
+				ImGui::SameLine(0, want);
+			}
+			first = false;
+			pending = 1;
+		};
+		auto button = [&](const UIImages::Bitmap* strip, const char* id, int picture, const char* tooltip, const char* label, bool down = false, bool enabled = true) {
+			next(1);
+			ImGui::BeginGroup();
+			ImGui::BeginDisabled(!enabled);
+			if (down) {
+				ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+			}
+			ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(3, 3));
+			bool pressed;
+			const float label_width = s_options.text_labels ? std::max(size, ImGui::CalcTextSize(label).x) : size;
+			if (strip) {
+				const float w = static_cast<float>(strip->width), h = static_cast<float>(strip->height);
+				const float uw = h / w; // square pictures across the strip
+				pressed = ImGui::ImageButton(id, strip->texture, ImVec2(label_width, size), ImVec2(uw * static_cast<float>(picture), 0), ImVec2(uw * static_cast<float>(picture + 1), 1));
+			} else {
+				pressed = ImGui::Button(fmt::format("{}{}", label, id).c_str(), ImVec2(label_width + 6, size + 6));
+			}
+			ImGui::PopStyleVar();
+			if (down) {
+				ImGui::PopStyleColor();
+			}
+			if (s_options.text_labels && strip) {
+				ImGui::TextUnformatted(label);
+			}
+			ImGui::EndDisabled();
+			ImGui::EndGroup();
+			ImGui::SetItemTooltip("%s", tooltip);
+			return pressed;
+		};
+		const auto* selected = selected_creature();
+		const bool alive = selected && !selected->dead;
+		if (s_options.standard_bar) {
+			const auto* strip = UIImages::exe_bitmap("creatures2.exe", 128);
+			if (button(strip, "##next", 0, "Next Norn", "Next", false, !s_paused)) {
+				next_creature(1);
+			}
+			if (button(strip, "##view", 1, "Creature's View", "Eye View", s_options.creatures_view, alive && !s_paused)) {
+				s_options.creatures_view = !s_options.creatures_view;
+			}
+			if (button(strip, "##track", 2, "Track Norn", "Track", s_options.track_norn)) {
+				s_options.track_norn = !s_options.track_norn;
+			}
+			if (button(strip, "##indicator", 3, "Norn Indicator", "Norn?", s_c2_halo, selected != nullptr)) {
+				s_c2_halo = !s_c2_halo;
+			}
+			pending = 10;
+			if (button(strip, "##play", 4, "Play", "Play", !s_paused, s_paused)) {
+				s_paused = false;
+			}
+			if (button(strip, "##pause", 5, "Pause", "Pause", s_paused, !s_paused)) {
+				s_paused = true;
+			}
+			pending = 10;
+			if (button(strip, "##help", 6, "Help", "Help")) {
+				s_show_help = true;
+			}
+			button(strip, "##home", 7, "Home Page", "CyberLife", false, false); // the old web link is gone
+			pending = 16;
+		}
+		if (s_options.pointer_bar) {
+			const auto* strip = UIImages::exe_bitmap("creatures2.exe", 151);
+			auto* hand = g_engine_context.objects->try_get(g_engine_context.pointer->m_pointer_tool);
+			const bool hidden = hand && (hand->attr & 16);
+			// the Pointer toolbar is disabled while paused (C2-UI-022)
+			if (button(strip, "##hide", 0, "Hide Hand", "Invisible", hidden, hand != nullptr && !s_paused)) {
+				// the hand's "invisible to creatures" bit; still drawn and still working (C2-UI-023)
+				hand->attr = static_cast<uint8_t>(hand->attr ^ 16);
+			}
+			pending = 10;
+			auto& push = g_engine_context.pointer->m_push_hand;
+			if (button(strip, "##teach", 1, "Teaching Hand", "Teach", !push, !s_paused)) {
+				push = false;
+			}
+			if (button(strip, "##push", 2, "Push Hand", "Push", push, !s_paused)) {
+				push = true;
+			}
+			pending = 16;
+		}
+		if (s_options.applets_bar) {
+			// the kits in registration order with gaps after the fifth and tenth (C2-UI-030), with
+			// the pictures their registration gives (C2-UI-035)
+			const auto* strip = UIImages::exe_bitmap("creatures2.exe", 226);
+			struct C2Button {
+				const char* kit;
+				int picture;
+				const char* label;
+				const char* tooltip;
+			};
+			static const C2Button C2_BUTTONS[] = {
+				{"Hatchery", 0, "Hatchery", "The Hatchery"}, {"Owner", 2, "Owner", "Owner's Kit"}, {"Health", 3, "Health", "Health Kit"},
+				{"Funeral", 9, "Graveyard", "Graveyard Kit"}, {"Breeder", 5, "Breeder", "Breeder's Kit"}, {nullptr, 0, nullptr, nullptr},
+				{"Science", 4, "Science", "Science Kit"}, {"Neuro", 12, "Neuro", "Neuroscience Kit"}, {"Observe", 6, "Observation", "Observation Kit"},
+				{"Injector", 7, "Injector", "Agent Injector"}, {"Chronicles", 8, "Chronicles", "Chronicles Kit"}, {nullptr, 0, nullptr, nullptr},
+				{"Ecology", 1, "Ecology", "Ecology Kit"},
+			};
+			for (const auto& k : C2_BUTTONS) {
+				if (!k.kit) {
+					pending = 10;
+					continue;
+				}
+				const bool open = Kits::is_open(k.kit);
+				if (button(strip, fmt::format("##kit{}", k.kit).c_str(), k.picture, k.tooltip, k.label, open, open || Kits::kit_enabled(k.kit))) {
+					Kits::open_or_raise(k.kit);
+				}
+			}
+			pending = 16;
+		}
+		if (s_options.favourites_bar) {
+			// "Speech History:" with Say, "Places:" with Goto (C2-UI-074, 075, 086)
+			const auto* strip = UIImages::exe_bitmap("creatures2.exe", 150);
+			next(0, 300);
+			ImGui::AlignTextToFramePadding();
+			ImGui::TextUnformatted("Speech History:");
+			ImGui::SameLine();
+			ImGui::SetNextItemWidth(150 * UIStyle::scale());
+			const bool said = ImGui::InputText("##say", s_sentence, sizeof(s_sentence), ImGuiInputTextFlags_EnterReturnsTrue);
+			ImGui::SameLine(0, 0);
+			const auto& history = g_engine_context.world->speech_history;
+			if (ImGui::BeginCombo("##history", nullptr, ImGuiComboFlags_NoPreview)) {
+				for (auto it = history.rbegin(); it != history.rend(); ++it) {
+					if (ImGui::Selectable(it->c_str())) {
+						std::snprintf(s_sentence, sizeof(s_sentence), "%s", it->c_str());
+					}
+				}
+				ImGui::EndCombo();
+			}
+			if ((button(strip, "##saybutton", 0, "Say", "Say", false, !s_paused) || said) && c2_say_allowed()) {
+				say(s_sentence);
+				s_sentence[0] = '\0';
+			}
+			pending = 10;
+			next(10, 200);
+			ImGui::AlignTextToFramePadding();
+			ImGui::TextUnformatted("Places:");
+			ImGui::SameLine();
+			static int place = -1;
+			auto& places = g_engine_context.world->favorite_places;
+			const char* preview = place >= 0 && static_cast<size_t>(place) < places.size() && !places[static_cast<size_t>(place)].name.empty() ? places[static_cast<size_t>(place)].name.c_str() : "";
+			ImGui::SetNextItemWidth(120 * UIStyle::scale());
+			if (ImGui::BeginCombo("##places", preview)) {
+				for (size_t i = 0; i < places.size(); ++i) {
+					if (!places[i].name.empty() && ImGui::Selectable(places[i].name.c_str(), place == static_cast<int>(i))) {
+						place = static_cast<int>(i);
+					}
+				}
+				ImGui::EndCombo();
+			}
+			first = false;
+			if (button(strip, "##goto", 1, "Goto", "Goto", false, !s_paused && preview[0] != '\0')) {
+				const auto& p = places[static_cast<size_t>(place)];
+				auto r = to_rectf(g_engine_context.viewport->get_main_camera_rect());
+				g_engine_context.viewport->centre_on(p.x + r.width / 2, p.y + r.height / 2, true);
+				s_options.track_norn = false;
+			}
+		}
+		height = ImGui::GetWindowHeight();
+	}
+	ImGui::End();
+	ImGui::PopStyleVar();
+	return height;
+}
+
 float draw_toolbar(float top) {
+	if (is_c2()) {
+		return draw_c2_toolbars(top);
+	}
 	if (!s_options.show_toolbar) {
 		return 0;
 	}
@@ -1496,9 +2023,7 @@ float draw_toolbar(float top) {
 		if (picture_button("##track", 3, "Track Norn", s_options.track_norn)) {
 			s_options.track_norn = !s_options.track_norn;
 		}
-		if (picture_button("##which", 5, "Which is my Norn", false, selected_creature() != nullptr)) {
-			s_which_is_my_norn_until = ImGui::GetTime() + 3;
-		}
+		if (picture_button("##which", 5, "Which is my Norn", false, selected_creature() != nullptr)) select_creature(*selected_creature());
 		if (picture_button("##view", 4, "Creature's view", s_options.creatures_view)) {
 			s_options.creatures_view = !s_options.creatures_view;
 		}
@@ -1516,7 +2041,47 @@ float draw_toolbar(float top) {
 			{"Observe", 12, "Observation Kit"}, {"Injector", 13, "Object Injector"}, {"Score", 14, "Performance Kit"},
 			{"Funeral", 15, "Creature Graveyard"},
 		};
+		if (is_c2()) {
+			// Creatures 2's Applets toolbar (C2-UI-030): one button per tool in registration
+			// order, a gap after the fifth and tenth; enabled by the tool's condition (C2-UI-034).
+			// The original's button pictures aren't in the game's data we use, so they carry words.
+			struct C2Button {
+				const char* kit;
+				const char* label;
+				const char* tooltip;
+			};
+			static const C2Button C2_BUTTONS[] = {
+				{"Hatchery", "Hatchery", "The Hatchery"}, {"Owner", "Owner", "Owner's Kit"}, {"Health", "Health", "Health Kit"},
+				{"Funeral", "Graveyard", "Graveyard Kit"}, {"Breeder", "Breeders", "Breeder's Kit"}, {nullptr, nullptr, nullptr},
+				{"Science", "Science", "Science Kit"}, {"Neuro", "Neuro", "Neuroscience Kit"}, {"Observe", "Observe", "Observation Kit"},
+				{"Injector", "Injector", "Agent Injector"}, {"Chronicles", "Chronicles", "Chronicles Kit"}, {nullptr, nullptr, nullptr},
+				{"Ecology", "Ecology", "Ecology Kit"},
+			};
+			for (const auto& k : C2_BUTTONS) {
+				if (!k.kit) {
+					gap();
+					continue;
+				}
+				ImGui::SameLine(0, 1);
+				const bool open = Kits::is_open(k.kit);
+				ImGui::BeginDisabled(!open && !Kits::kit_enabled(k.kit));
+				if (open) {
+					ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+				}
+				if (ImGui::Button(fmt::format("{}##kit{}", k.label, k.kit).c_str())) {
+					Kits::open_or_raise(k.kit);
+				}
+				if (open) {
+					ImGui::PopStyleColor();
+				}
+				ImGui::EndDisabled();
+				ImGui::SetItemTooltip("%s", k.tooltip);
+			}
+		}
 		for (const auto& k : KIT_BUTTONS) {
+			if (is_c2()) {
+				break;
+			}
 			if (!k.kit) {
 				gap();
 				continue;
@@ -1540,6 +2105,226 @@ float draw_toolbar(float top) {
 }
 
 // --- the status bar (Q1, Q31) ---
+
+// whether the system measures in metric units (C2-UI-092 chooses Celsius or Fahrenheit by it)
+bool uses_metric() {
+#ifdef __APPLE__
+	CFLocaleRef locale = CFLocaleCopyCurrent();
+	bool metric = true;
+	if (locale) {
+		if (auto value = static_cast<CFBooleanRef>(CFLocaleGetValue(locale, kCFLocaleUsesMetricSystem))) {
+			metric = CFBooleanGetValue(value);
+		}
+		CFRelease(locale);
+	}
+	return metric;
+#else
+	return true;
+#endif
+}
+
+// Creatures 2's status bar (C2-UI-091 to 095): the prompt; Albia (season, year, the time of day in
+// five steps, the temperature and its 0 to 4 gauge); up to three event tiles; the selected
+// creature's health bar (Glycogen, flashing red below 25) and its strongest need above 31. No
+// score: the original has none in its window (C2-UI-100).
+// One of the status bar's pictures (C2-UI-097), a bitmap of creatures2.exe in a sunken pane;
+// false if the picture can't be had (the drawn stand-in is used then).
+bool c2_status_picture(const char* id, int resource, float width, bool corner_key = false) {
+	const auto* bmp = UIImages::exe_bitmap("creatures2.exe", resource, corner_key);
+	if (!bmp) {
+		return false;
+	}
+	const ImVec2 pad = ImGui::GetStyle().FramePadding;
+	const ImVec2 at = ImGui::GetCursorScreenPos();
+	const ImVec2 size(width + 4, std::max(ImGui::GetTextLineHeight() + pad.y * 2, static_cast<float>(bmp->height) + 4));
+	ImGui::InvisibleButton(id, size);
+	auto* draw = ImGui::GetWindowDrawList();
+	draw->AddLine(at, ImVec2(at.x + size.x, at.y), ImGui::GetColorU32(ImGuiCol_Border));
+	draw->AddLine(at, ImVec2(at.x, at.y + size.y), ImGui::GetColorU32(ImGuiCol_Border));
+	draw->AddLine(ImVec2(at.x, at.y + size.y), ImVec2(at.x + size.x, at.y + size.y), ImGui::GetColorU32(ImGuiCol_BorderShadow));
+	draw->AddLine(ImVec2(at.x + size.x, at.y), ImVec2(at.x + size.x, at.y + size.y), ImGui::GetColorU32(ImGuiCol_BorderShadow));
+	UIImages::draw_bitmap(draw, bmp, ImVec2(at.x + 2 + (width - static_cast<float>(bmp->width)) / 2, at.y + (size.y - static_cast<float>(bmp->height)) / 2), 1);
+	return true;
+}
+
+template <typename Pane>
+void draw_c2_status(Creature* c, Pane& pane) {
+	const ImVec2 pad = ImGui::GetStyle().FramePadding;
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextUnformatted(s_paused ? "Paused" : "For Help, press F1");
+	{
+		// the panes sit at the right-hand end
+		auto pane_w = [&](const char* t) { return ImGui::CalcTextSize(t).x + pad.x * 2 + ImGui::GetStyle().ItemSpacing.x; };
+		const float spacing = ImGui::GetStyle().ItemSpacing.x;
+		const float panes = 52 + spacing + pane_w("Autumn  Year: 000") + 52 + spacing + 52 + spacing + pane_w("-15\u00b0F") + 3 * pane_w("DEATH") + 68 + spacing + 20 + spacing + 20 + spacing * 3;
+		const float after_help = ImGui::GetStyle().WindowPadding.x + ImGui::CalcTextSize(s_paused ? "Paused" : "For Help, press F1").x + 10;
+		ImGui::SameLine(std::max(after_help, ImGui::GetWindowWidth() - panes - ImGui::GetStyle().WindowPadding.x));
+	}
+	const auto* world = C2World::loaded();
+	if (world && world->map) {
+		const auto& map = *world->map;
+		static const char* SEASONS[4] = {"Spring", "Summer", "Autumn", "Winter"};
+		const uint32_t season = (map.day / 4) & 3;
+		static const char* TIMES[5] = {"Dawn", "Morning", "Afternoon", "Evening", "Night"};
+		if (c2_status_picture("##seasonpic", 152 + static_cast<int>(season), 48)) {
+			ImGui::SetItemTooltip("%s", SEASONS[season]);
+			ImGui::SameLine();
+		}
+		pane("##season", fmt::format("{}  Year: {}", SEASONS[season], map.year), "Autumn  Year: 000", true);
+		ImGui::SetItemTooltip("Season and year");
+		ImGui::SameLine();
+		// the time of day as a five-step picture: dawn, morning, afternoon, evening, night
+		static const int TIME_PICTURES[5] = {163, 194, 196, 195, 197};
+		if (c2_status_picture("##timeofday", TIME_PICTURES[map.time_of_day % 5], 48)) {
+			ImGui::SetItemTooltip("%s", TIMES[map.time_of_day % 5]);
+		} else {
+			const ImVec2 at = ImGui::GetCursorScreenPos();
+			const float h = ImGui::GetTextLineHeight() + pad.y * 2, w = 5 * 9 + 4;
+			ImGui::InvisibleButton("##timeofday", ImVec2(w, h));
+			auto* draw = ImGui::GetWindowDrawList();
+			for (uint32_t i = 0; i < 5; ++i) {
+				const ImVec2 a(at.x + 2 + static_cast<float>(i) * 9, at.y + 3), b(a.x + 7, at.y + h - 3);
+				draw->AddRectFilled(a, b, i == map.time_of_day ? IM_COL32(250, 210, 60, 255) : IM_COL32(110, 110, 110, 255));
+			}
+			ImGui::SetItemTooltip("%s", TIMES[map.time_of_day % 5]);
+		}
+		ImGui::SameLine();
+		// the temperature where the selected creature is, else the middle of the view, else 127
+		// (C2-UI-092); Celsius or Fahrenheit by the system's measurement setting
+		int32_t t = 127;
+		const sfc::CRoomV2* room = nullptr;
+		if (c) {
+			room = C2World::room_at(static_cast<float>(c->footx), static_cast<float>(c->footy) - 1);
+		} else {
+			const auto r = to_rectf(g_engine_context.viewport->get_main_camera_rect());
+			room = C2World::room_at(r.x + r.width / 2, r.y + r.height / 2);
+		}
+		if (room) {
+			t = room->temperature;
+		}
+		const int32_t celsius = t * 80 / 255 - 15;
+		static const bool metric = uses_metric();
+		const std::string temperature = metric ? fmt::format("{}°C", celsius) : fmt::format("{}°F", celsius * 9 / 5 + 32);
+		const int32_t gauge = std::clamp(t * 4 / 255, 0, 4);
+		if (c2_status_picture("##temperaturepic", 164 + gauge, 48)) {
+			ImGui::SetItemTooltip("Temperature");
+			ImGui::SameLine();
+			pane("##temperature", temperature, "-15°F", true);
+		} else {
+			pane("##temperature", fmt::format("{} {}", temperature, std::string(static_cast<size_t>(gauge), '|')), "-15°F ||||", true);
+		}
+		ImGui::SetItemTooltip("Temperature");
+		ImGui::SameLine();
+	}
+	// up to three event tiles, the newest first; a double click clears it and goes there, and
+	// opens the Owner's Kit for a birth or the Graveyard for a death (C2-UI-094)
+	auto& events = g_engine_context.world->events;
+	for (int i = 0; i < 3; ++i) {
+		const size_t index = events.size() - 1 - static_cast<size_t>(i);
+		Object* obj = i < static_cast<int>(events.size()) ? g_engine_context.objects->try_get(events[index]) : nullptr;
+		std::string text;
+		if (obj) {
+			auto* ec = obj->as_creature();
+			text = ec ? (ec->dead ? "DEATH" : "BIRTH") : " EGG ";
+		}
+		pane(fmt::format("##event{}", i).c_str(), text, "DEATH", obj != nullptr);
+		if (obj && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+			auto b = obj->get_bbox();
+			g_engine_context.viewport->centre_on(b.x + b.width / 2, b.y + b.height / 2);
+			if (auto* ec = obj->as_creature()) {
+				g_engine_context.world->current_norn = ec->uid;
+				Kits::open_or_raise(ec->dead ? "Funeral" : "Owner");
+			}
+			events.erase(events.begin() + static_cast<std::ptrdiff_t>(index));
+			break;
+		}
+		if (obj) {
+			ImGui::SetItemTooltip("%s", obj->as_creature() ? creature_label(*obj->as_creature()).c_str() : get_object_name(obj).c_str());
+		}
+		ImGui::SameLine();
+	}
+	// the selected creature: the health bar of 2 to 5 stages, red and flashing below 25, and the
+	// strongest need if above 31 (C2-UI-095)
+	// pictures (C2-UI-097): the health bar 0 none, 1 dead, 2 to 5 by level; the heart 0 none,
+	// 1 dead, then beating through three sizes with a delay of level / 25 ticks (at least 1)
+	int health_frame = 0, level = 0;
+	if (c && !c->dead) {
+		level = C2Creatures::body(*c).chemicals[72]; // Glycogen
+		health_frame = level * 4 / 256 + 2;
+	} else if (c) {
+		health_frame = 1;
+	}
+	static const int HEALTH_PICTURES[6] = {232, 199, 172, 173, 171, 170};
+	const bool health_flash = health_frame >= 2 && level < 25 && (static_cast<int>(ImGui::GetTime() * 2) & 1);
+	const std::string health_tip = health_frame >= 2 ? fmt::format("Health: {}%", level * 100 / 255) : c ? "Dead" : "No creature selected";
+	if (UIImages::exe_bitmap("creatures2.exe", HEALTH_PICTURES[health_frame])) {
+		c2_status_picture("##health", HEALTH_PICTURES[health_flash ? 0 : health_frame], 64, true);
+		ImGui::SetItemTooltip("%s", health_tip.c_str());
+		ImGui::SameLine();
+		static uint32_t beat = 0, beat_tick = 0;
+		const uint32_t tick = g_engine_context.world->tick;
+		const uint32_t delay = static_cast<uint32_t>(std::max(1, level / 25));
+		if (tick < beat_tick || tick - beat_tick >= delay) {
+			beat = (beat + 1) % 4;
+			beat_tick = tick;
+		}
+		static const int BEATS[4] = {174, 175, 176, 175};
+		const int heart = health_frame == 0 ? 233 : health_frame == 1 ? 231 : BEATS[beat];
+		c2_status_picture("##heart", heart, 16, true);
+		ImGui::SetItemTooltip("%s", health_tip.c_str());
+	} else {
+		const ImVec2 at = ImGui::GetCursorScreenPos();
+		const float h = ImGui::GetTextLineHeight() + pad.y * 2, w = 5 * 8 + 4;
+		ImGui::InvisibleButton("##health", ImVec2(w, h));
+		auto* draw = ImGui::GetWindowDrawList();
+		int stages = 0;
+		bool flash = false;
+		std::string tip = "No creature selected";
+		if (c && !c->dead) {
+			const int32_t level = C2Creatures::body(*c).chemicals[72]; // Glycogen
+			stages = level * 4 / 256 + 2;
+			flash = level < 25 && (static_cast<int>(ImGui::GetTime() * 2) & 1);
+			tip = fmt::format("Health: {}%", level * 100 / 255);
+		} else if (c) {
+			stages = 1;
+			tip = "Dead";
+		}
+		for (int i = 0; i < 5; ++i) {
+			const ImVec2 a(at.x + 2 + static_cast<float>(i) * 8, at.y + 3), b(a.x + 6, at.y + h - 3);
+			const ImU32 colour = i < stages ? (flash || (stages <= 2 && c && !c->dead && C2Creatures::body(*c).chemicals[72] < 25) ? IM_COL32(220, 40, 40, 255) : IM_COL32(60, 180, 60, 255)) : IM_COL32(110, 110, 110, 255);
+			if (!(flash && i < stages)) {
+				draw->AddRectFilled(a, b, colour);
+			}
+		}
+		ImGui::SetItemTooltip("%s", tip.c_str());
+	}
+	ImGui::SameLine();
+	static const char* NEEDS[17] = {"Pain", "Need for Pleasure", "Hunger", "Coldness", "Hotness", "Tiredness", "Sleepiness", "Loneliness", "Crowdedness", "Fear", "Boredom", "Anger", "Sex Drive", "Injury", "Suffocation", "Thirst", "Stress"};
+	std::string need;
+	int need_drive = -1;
+	if (c && !c->dead) {
+		const auto& drives = C2Creatures::body(*c).drives;
+		size_t best = 0;
+		for (size_t d = 1; d < drives.size(); ++d) {
+			if (drives[d] > drives[best]) {
+				best = d;
+			}
+		}
+		if (drives[best] > 31) {
+			need = NEEDS[best];
+			need_drive = static_cast<int>(best);
+		}
+	}
+	if (UIImages::exe_bitmap("creatures2.exe", 177)) {
+		// picture frame = drive + 1; frame 0 (no need) is an empty pane
+		if (need_drive < 0 || !c2_status_picture("##need", 177 + need_drive, 16, true)) {
+			pane("##need", "", "W", false);
+		}
+	} else {
+		pane("##need", need.size() > 10 ? need.substr(0, 9) + "." : need, "Sleepiness", c != nullptr);
+	}
+	ImGui::SetItemTooltip("The strongest need%s%s", need.empty() ? "" : ": ", need.c_str());
+}
 
 float draw_status_bar() {
 	if (!s_options.show_status_bar) {
@@ -1581,6 +2366,13 @@ float draw_status_bar() {
 		auto width_of = [&](const char* t) {
 			return ImGui::CalcTextSize(t).x + pad.x * 2 + ImGui::GetStyle().ItemSpacing.x;
 		};
+		if (is_c2()) {
+			draw_c2_status(c, pane);
+			height = ImGui::GetWindowHeight();
+			ImGui::End();
+			ImGui::PopStyleVar();
+			return height;
+		}
 		const float right = width_of("DEATH") * 4 + width_of("xx") + width_of("Life Force 100%") + width_of("Score xxxxxx");
 		ImGui::AlignTextToFramePadding();
 		ImGui::TextUnformatted(s_paused ? "Paused" : "For Help, press F1");
@@ -1811,7 +2603,30 @@ void draw_clock(float top, float left) {
 		}
 		// The day: a dial with the sun or the moon on its way round, and the day's number (a
 		// wolfling run's own days during a run)
-		{
+		if (const auto* c2 = is_c2() ? C2World::loaded() : nullptr; c2 && c2->map) {
+			// Creatures 2's own calendar (C2-TIME-002, 003): five steps a day of 3,600 ticks each, 16
+			// days a year in four seasons. Steps 0 to 3 are the daylight arc, 4 the night.
+			const auto& map = *c2->map;
+			const uint32_t tick = g_engine_context.world->tick;
+			const float step = std::min(4.999f, static_cast<float>(map.time_of_day % 5) + static_cast<float>((tick + 1) % 3600) / 3600.f);
+			const float dial = step < 4 ? 0.22f + step / 4 * 0.56f : std::fmod(0.78f + (step - 4) * 0.44f, 1.f);
+			const float h = ImGui::GetFrameHeight();
+			const ImVec2 at = ImGui::GetCursorScreenPos();
+			ImGui::Dummy(ImVec2(h, h));
+			DayNight::draw_dial(ImGui::GetWindowDrawList(), ImVec2(at.x + h / 2, at.y + h / 2), h * 0.42f, dial);
+			static const char* const SEASONS[4] = {"Spring", "Summer", "Autumn", "Winter"};
+			static const char* const TIMES[5] = {"dawn", "morning", "afternoon", "evening", "night"};
+			const uint32_t season = map.day / 4 % 4;
+			const uint32_t seconds = tick / 10;
+			const std::string about = fmt::format("{}, day {} of 4 \xc2\xb7 {} \xc2\xb7 year {} \xc2\xb7 {}:{:02}:{:02} in this world", SEASONS[season], map.day % 4 + 1,
+				TIMES[map.time_of_day % 5], map.year + 1, seconds / 3600, seconds / 60 % 60, seconds % 60);
+			ImGui::SetItemTooltip("%s", about.c_str());
+			ImGui::SameLine(0, 4);
+			ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (h - ImGui::GetTextLineHeight()) / 2);
+			UIText::steady_text(fmt::format("{} \xc2\xb7 Y{}", SEASONS[season], map.year + 1).c_str(), "Summer \xc2\xb7 Y00", ImGui::GetColorU32(ImGuiCol_Text), 0);
+			ImGui::SetItemTooltip("%s", about.c_str());
+			ImGui::SameLine();
+		} else {
 			const uint32_t tick = g_engine_context.world->tick;
 			const float h = ImGui::GetFrameHeight();
 			const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -2441,9 +3256,10 @@ float draw_modern_bar() {
 		if (ImGui::InvisibleButton("##portrait", ImVec2(2 * R, 2 * R))) {
 			Kits::open_pane(Kits::Pane::Norn, 0);
 		}
+		if (c && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) select_creature(*c);
 		if (c) {
 			const int32_t health = c->dead ? 0 : creature_health_percent(*c);
-			ImGui::SetItemTooltip("%s \xc2\xb7 %d%%%s", creature_label(*c).c_str(), health, c->asleep ? " \xc2\xb7 asleep" : "");
+			ImGui::SetItemTooltip("%s \xc2\xb7 %d%%%s\nDouble-click to locate this Norn", creature_label(*c).c_str(), health, c->asleep ? " \xc2\xb7 asleep" : "");
 		} else {
 			ImGui::SetItemTooltip("No Norn chosen");
 		}
@@ -2710,7 +3526,7 @@ void draw_heal_tray() {
 			ImGui::SameLine();
 			UIArt::glyph_text(c->dead ? UIArt::Glyph::Dead : c->asleep ? UIArt::Glyph::Sleepy : UIArt::Glyph::Eye, UIArt::INK_SOFT, c->dead ? "Dead" : c->asleep ? "Asleep" : "Awake",
 				ImGui::GetColorU32(ImGuiCol_TextDisabled));
-			if (c->bacterium.state) {
+			if (is_c2() ? C2Creatures::body(*c).bacterium.state != 0 : c->bacterium.state != 0) {
 				ImGui::SameLine();
 				UIArt::glyph_text(UIArt::Glyph::Fear, IM_COL32(255, 120, 90, 255), "Ill", IM_COL32(255, 150, 120, 255));
 			}
@@ -2795,10 +3611,24 @@ void draw_teach_tray() {
 		if (!c) {
 			UIArt::glyph_text(UIArt::Glyph::Dot, UIArt::INK_SOFT, "Choose a Norn first", ImGui::GetColorU32(ImGuiCol_TextDisabled));
 		} else {
-			auto* it = g_engine_context.objects->try_get(c->attention);
+			auto* it = is_c2() ? C2Creatures::attended(*c) : g_engine_context.objects->try_get(c->attention);
 			UIArt::glyph_text(UIArt::Glyph::Eye, UIArt::INK_SOFT, it ? object_label(it).c_str() : "Nothing in particular", ImGui::GetColorU32(ImGuiCol_TextDisabled));
 			ImGui::SetItemTooltip("What %s is looking at", short_name(*c).c_str());
-			if (it) {
+			if (it && is_c2()) {
+				// Creatures 2: the object's category word from the game's list (C2-LANG-002, 003),
+				// green once the creature has it
+				const size_t slot = 16 + static_cast<size_t>(std::max(0, C2Creatures::category(*it)));
+				const std::string& noun = C2Language::default_word(slot);
+				const auto& w = C2Creatures::word(*c, slot);
+				const bool knows = !noun.empty() && w.candidate == noun && w.confidence >= C2_KNOWN_CONFIDENCE;
+				if (slot > 16 && !noun.empty() && UIArt::chip("##noun", knows ? UIArt::Glyph::Check : UIArt::Glyph::Speak, noun.c_str(), knows ? IM_COL32(70, 104, 40, 255) : 0)) {
+					say(noun);
+				}
+				if (slot > 16 && !noun.empty()) {
+					const std::string tip = knows ? fmt::format("{} knows \"{}\"; say it again", short_name(*c), noun) : fmt::format("Say \"{}\" while it looks", noun);
+					ImGui::SetItemTooltip("%s", tip.c_str());
+				}
+			} else if (it) {
 				const int32_t category = c->attention_category(*it);
 				std::string noun;
 				for (auto* obj : *g_engine_context.objects) {
@@ -2823,9 +3653,17 @@ void draw_teach_tray() {
 		ImGui::Separator();
 		ImGui::Spacing();
 		using UIArt::Glyph;
-		static const char* verbs[] = {"push", "pull", "stop", "come", "run", "get", "drop", "rest", "west", "east", "stay", "why"};
-		static const Glyph signs[] = {Glyph::Push, Glyph::Pull, Glyph::Stop, Glyph::Come, Glyph::Run, Glyph::Get, Glyph::Drop, Glyph::Rest, Glyph::West, Glyph::East, Glyph::Stay, Glyph::Why};
-		static const size_t index[] = {1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 0, 8};
+		static const char* c1_verbs[] = {"push", "pull", "stop", "come", "run", "get", "drop", "rest", "west", "east", "stay", "why"};
+		static const Glyph c1_signs[] = {Glyph::Push, Glyph::Pull, Glyph::Stop, Glyph::Come, Glyph::Run, Glyph::Get, Glyph::Drop, Glyph::Rest, Glyph::West, Glyph::East, Glyph::Stay, Glyph::Why};
+		static const size_t c1_index[] = {1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 0, 8};
+		// Creatures 2's fourteen action words are word slots 0 to 13 (C2-LANG-002)
+		static const char* c2_verbs[] = {"push", "pull", "stop", "come", "run", "get", "drop", "rest", "left", "right", "eat", "hit", "stay", "why"};
+		static const Glyph c2_signs[] = {Glyph::Push, Glyph::Pull, Glyph::Stop, Glyph::Come, Glyph::Run, Glyph::Get, Glyph::Drop, Glyph::Rest, Glyph::West, Glyph::East, Glyph::Hunger, Glyph::Anger, Glyph::Stay, Glyph::Why};
+		static const size_t c2_index[] = {1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 0, 8};
+		const bool c2 = is_c2();
+		const std::span<const char* const> verbs = c2 ? std::span<const char* const>(c2_verbs) : std::span<const char* const>(c1_verbs);
+		const Glyph* signs = c2 ? c2_signs : c1_signs;
+		const size_t* index = c2 ? c2_index : c1_index;
 		// all the same width, the widest word's, so they line up
 		float width = 0;
 		for (const char* verb : verbs) {
@@ -2835,7 +3673,11 @@ void draw_teach_tray() {
 		for (size_t i = 0; i < std::size(verbs); ++i) {
 			bool known = false;
 			std::string says;
-			if (c && index[i] < c->vocabulary.size()) {
+			if (c && c2) {
+				const auto& w = C2Creatures::word(*c, index[i]);
+				says = w.spoken.empty() ? w.candidate : w.spoken;
+				known = w.candidate == verbs[i] && w.confidence >= C2_KNOWN_CONFIDENCE;
+			} else if (c && index[i] < c->vocabulary.size()) {
 				const auto& v = c->vocabulary[index[i]];
 				says = v.out;
 				known = !v.out.empty() && std::equal(v.out.begin(), v.out.end(), verbs[i], verbs[i] + std::strlen(verbs[i]), [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); }) && v.out.size() == std::strlen(verbs[i]);
@@ -2902,7 +3744,7 @@ void draw_porthole(float bottom) {
 	}
 	auto* it = g_engine_context.objects->try_get(c->attention);
 	const int32_t left = static_cast<int32_t>(s_eye_x) - EYE_WIDTH / 2;
-	const int32_t top = std::clamp(static_cast<int32_t>(s_eye_y) - EYE_HEIGHT / 2, 0, CREATURES1_WORLD_HEIGHT - EYE_HEIGHT);
+	const int32_t top = std::clamp(static_cast<int32_t>(s_eye_y) - EYE_HEIGHT / 2, 0, world_height() - EYE_HEIGHT);
 	UIImages::creatures_view().look_at(Rect2i{left, top, EYE_WIDTH, EYE_HEIGHT}, EYE_WIDTH, EYE_HEIGHT);
 	// the modern layout shows it in its bottom panel (draw_hud); the original, in a window of
 	// its own at its own size
@@ -2911,7 +3753,8 @@ void draw_porthole(float bottom) {
 	}
 	const float zoom = 1.f;
 	ImGui::SetNextWindowPos(ImVec2(HUD_PAD, ImGui::GetIO().DisplaySize.y - bottom - HUD_PAD), ImGuiCond_FirstUseEver, ImVec2(0, 1));
-	const std::string title = fmt::format("Creature's View: {}###porthole", short_name(*c));
+	// Creatures 2's classic window is captioned "View" (C2-UI-087)
+	const std::string title = is_c2() && s_options.classic_layout ? std::string("View###porthole") : fmt::format("Creature's View: {}###porthole", short_name(*c));
 	if (ImGui::Begin(title.c_str(), &s_options.creatures_view, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
 		UIStyle::window_shadow();
 		ImVec2 pos = ImGui::GetCursorScreenPos();
@@ -3094,19 +3937,71 @@ void next_creature(int direction) {
 void draw_world_markers() {
 	auto* draw = ImGui::GetBackgroundDrawList();
 	auto& viewport = *g_engine_context.viewport;
-	auto rect = [&](Rect2f b, ImU32 colour, float thickness) {
-		float x = viewport.world_x_to_window_x(b.x);
-		float y = viewport.world_y_to_window_y(b.y);
-		draw->AddRect(ImVec2(x, y), ImVec2(x + b.width * viewport.scale, y + b.height * viewport.scale), colour, 0, 0, thickness);
-	};
 	auto* c = selected_creature();
-
-	// "Which is my norn?"
-	if (c && ImGui::GetTime() < s_which_is_my_norn_until) {
-		auto b = c->get_bbox();
-		// a 2 px pink outline (batch 4, Q23)
-		rect(Rect2f{b.x - 4, b.y - 4, b.width + 8, b.height + 8}, IM_COL32(255, 128, 255, 255), 2);
+	if (is_c2() && s_c2_halo) {
+		// the halo: the next of its 8 frames each tick, centred above the head; with no
+		// creature it goes (C2-UI-067)
+		if (!c) {
+			s_c2_halo = false;
+		} else {
+			try {
+				const auto& halo = g_engine_context.images->get_image("halo", 0, 8, ImageManager::IMAGE_SPR);
+				const int frame = static_cast<int>(g_engine_context.world->tick % 8);
+				const auto bounds = c->get_bbox();
+				const auto screen = viewport.get_screen_dest_rect();
+				draw->PushClipRect(ImVec2(screen.x, screen.y), ImVec2(screen.right(), screen.bottom()), true);
+				UIImages::draw_sprite_frame(draw, halo, frame,
+					ImVec2(viewport.world_x_to_window_x(bounds.x + bounds.width / 2) - halo.width(frame) * viewport.scale / 2,
+						viewport.world_y_to_window_y(bounds.y) - halo.height(frame) * viewport.scale),
+					viewport.scale);
+				draw->PopClipRect();
+				if (std::getenv("OPENC2_TEST_DIALOGS") && g_engine_context.world->tick % 50 == 0) {
+					fmt::print("TEST [Halo] frame {} of {} at {:.0f},{:.0f} size {}x{}\n", frame, halo.size(), viewport.world_x_to_window_x(bounds.x + bounds.width / 2), viewport.world_y_to_window_y(bounds.y), halo.width(frame), halo.height(frame));
+				}
+			} catch (const std::exception& e) {
+				fmt::print("WARN [Halo] {}\n", e.what());
+				s_c2_halo = false;
+			}
+		}
 	}
+	if (s_locator_generation != g_engine_context.generation()) return;
+	const double remaining = s_which_is_my_norn_until - ImGui::GetTime();
+	if (!c || remaining <= 0) return;
+	const auto bounds = c->get_bbox();
+	const auto screen = viewport.get_screen_dest_rect();
+	draw->PushClipRect(ImVec2(screen.x, screen.y), ImVec2(screen.right(), screen.bottom()), true);
+	const float fade = static_cast<float>(std::min(1.0, remaining / 1.5));
+	const double elapsed = 4.5 - remaining;
+	// The original six-frame indicator is read from the user's game data.
+	try {
+		const auto& arrow = g_engine_context.images->get_image("indi", 0, 6, ImageManager::IMAGE_SPR);
+		const int frame = static_cast<int>(elapsed * 8) % 6;
+		const bool drawn = UIImages::draw_sprite_frame(draw, arrow, frame,
+			ImVec2(viewport.world_x_to_window_x(bounds.x + bounds.width / 2) - arrow.width(frame) * viewport.scale / 2,
+				viewport.world_y_to_window_y(bounds.y) - arrow.height(frame) * viewport.scale), viewport.scale,
+			IM_COL32(255, 255, 255, static_cast<int>(255 * fade)));
+        if (drawn && std::getenv("OPENC1_TEST_LOCATOR")) {
+            static bool reported = false;
+            if (!reported) { fmt::print("TEST LOCATOR: {} original indi.spr ({} frames), {} body parts, fading marker\n", UIStyle::classic() ? "classic" : "modern", arrow.size(), c->all_parts().size()); reported = true; }
+        }
+	} catch (const std::exception&) {
+		// Optional indicator art must not prevent locating the selected creature.
+		const ImVec2 at(viewport.world_x_to_window_x(c->ground_x()), viewport.world_y_to_window_y(bounds.y) - 12);
+		draw->AddTriangleFilled(ImVec2(at.x - 8, at.y - 12), ImVec2(at.x + 8, at.y - 12), at, IM_COL32(255, 190, 90, static_cast<int>(255 * fade)));
+	}
+	if (!UIStyle::classic()) {
+		const float pulse = static_cast<float>(0.5 + 0.5 * std::cos(elapsed * 6.283185307));
+		const ImU32 tint = IM_COL32(255, 185, 75, static_cast<int>((20 + 55 * pulse) * fade));
+		for (const auto* part : c->all_parts()) {
+			if (!part || !part->gallery().has_frame(part->frame())) continue;
+			const ImVec2 at(viewport.world_x_to_window_x(part->x()), viewport.world_y_to_window_y(part->y()));
+			for (int i = 0; i < 8; ++i) {
+				const float angle = static_cast<float>(i) * 0.785398163f;
+				UIImages::draw_sprite_frame(draw, part->gallery(), part->frame(), ImVec2(at.x + std::cos(angle) * 3, at.y + std::sin(angle) * 3), viewport.scale, tint);
+			}
+		}
+	}
+	draw->PopClipRect();
 }
 
 // Track Norn (batch 4, Q17): keep the selected creature horizontally centred with its
@@ -3116,9 +4011,78 @@ float s_track_vx = 0, s_track_vy = 0;
 int32_t s_track_paused_ticks = -1; // -1: not paused
 constexpr float TRACK_MAX_SPEED = 25;
 
+// Creatures 2 classic (C2-UI-081 to 085): tracking, free or off. Keys or Goto make it free
+// (shown as off, with no return of its own); Track Norn or selecting a creature turns it on
+// and recentres at once. Off: the creature may wander anywhere in the middle two thirds
+// across and the middle half down (no top margin at the world's top, no bottom margin at its
+// bottom), then the view jumps to put its centre in the middle and five eighths down.
+// Smooth Scrolling: speeds change by 3 towards it beyond a quarter of the width or a sixth
+// of the height, at most 24, the view moves a third of the speed, then each speed steps
+// back by 1.
+void c2_track_tick(Creature* c) {
+	auto& viewport = *g_engine_context.viewport;
+	static bool was_tracking = false;
+	static ObjectHandle was_selected;
+	if (viewport.manually_scrolling()) {
+		s_options.track_norn = false; // free
+	}
+	const bool tracking = s_options.track_norn && c && c->movement_status != MOVEMENT_MOUSEDRIVEN;
+	const bool recentre = tracking && (!was_tracking || was_selected != c->uid);
+	was_tracking = s_options.track_norn;
+	was_selected = c ? c->uid : ObjectHandle();
+	if (!tracking) {
+		s_track_vx = s_track_vy = 0;
+		return;
+	}
+	auto camera = to_rectf(viewport.get_main_camera_rect());
+	const auto box = c->get_bbox();
+	float rx = box.x + box.width / 2 - camera.x;
+	if (rx > CREATURES1_WORLD_WIDTH / 2) {
+		rx -= CREATURES1_WORLD_WIDTH;
+	} else if (rx < -CREATURES1_WORLD_WIDTH / 2) {
+		rx += CREATURES1_WORLD_WIDTH;
+	}
+	const float ry = box.y + box.height / 2 - camera.y;
+	const float dx = rx - camera.width / 2;
+	const float dy = ry - camera.height * 5 / 8;
+	// debugging: OPENC2_TEST_TRACK=1 prints the creature's place in the view every 10 ticks
+	if (std::getenv("OPENC2_TEST_TRACK") && g_engine_context.world->tick % 10 == 0) {
+		fmt::print("TEST [Track] tick {} creature at {:.0f},{:.0f} in a {:.0f}x{:.0f} view at {:.0f},{:.0f}{}\n", g_engine_context.world->tick, rx, ry, camera.width, camera.height, camera.x, camera.y, recentre ? " (recentre)" : "");
+	}
+	if (recentre) {
+		s_track_vx = s_track_vy = 0;
+		viewport.scroll_by(static_cast<int32_t>(dx), static_cast<int32_t>(dy));
+		return;
+	}
+	if (!viewport.smooth_scrolling) {
+		const float top = camera.y <= 0 ? 0 : camera.height / 4;
+		const float bottom = camera.bottom() >= static_cast<float>(world_height()) ? camera.height : camera.height * 3 / 4;
+		const bool comfortable = rx >= camera.width / 6 && rx <= camera.width * 5 / 6 && ry >= top && ry <= bottom;
+		if (!comfortable) {
+			viewport.scroll_by(static_cast<int32_t>(dx), static_cast<int32_t>(dy));
+		}
+		return;
+	}
+	auto step = [](float& v, float off, float threshold) {
+		if (std::abs(off) > threshold) {
+			v = std::clamp(v + (off > 0 ? 3.f : -3.f), -24.f, 24.f);
+		}
+		const float move = std::trunc(v / 3);
+		v += v > 0 ? -1 : v < 0 ? 1 : 0;
+		return move;
+	};
+	const float mx = step(s_track_vx, dx, camera.width / 4);
+	const float my = step(s_track_vy, dy, camera.height / 6);
+	viewport.scroll_by(static_cast<int32_t>(mx), static_cast<int32_t>(my));
+}
+
 void track_norn_tick() {
 	auto* c = selected_creature();
 	auto& viewport = *g_engine_context.viewport;
+	if (is_c2() && s_options.classic_layout) {
+		c2_track_tick(c);
+		return;
+	}
 	if (!s_options.track_norn || !c || c->movement_status == MOVEMENT_MOUSEDRIVEN) {
 		s_track_vx = s_track_vy = 0;
 		return;
@@ -3193,7 +4157,7 @@ void creatures_view_tick() {
 		return;
 	}
 	float tx, ty;
-	if (c->has_target && !c->asleep && c->target_y <= CREATURES1_WORLD_HEIGHT && g_engine_context.objects->try_get(c->attention)) {
+	if (c->has_target && !c->asleep && c->target_y <= world_height() && g_engine_context.objects->try_get(c->attention)) {
 		tx = c->target_x;
 		ty = c->target_y;
 	} else {
@@ -3392,6 +4356,10 @@ void draw_dialogs() {
 			ImGui::Checkbox("Script errors", &s_options.show_script_errors);
 			ImGui::SeparatorText("Camera");
 			ImGui::Checkbox("Smooth scrolling", &g_engine_context.viewport->smooth_scrolling);
+			if (is_c2()) {
+				ImGui::Checkbox("Developer menus in the classic interface (World, Testing)", &s_options.developer_menus);
+			}
+			ImGui::Checkbox("Smooth motion (draw between ticks)", &g_engine_context.viewport->smooth_motion);
 			ImGui::Checkbox("Wrap round", &g_engine_context.viewport->infinite_scroll);
 			ImGui::SetItemTooltip("Scroll on past the world's ends, round to the other side");
 			bool big = g_engine_context.viewport->scale > 1;
@@ -3411,14 +4379,15 @@ void draw_dialogs() {
 
 	if (s_show_tip) {
 		centre(420);
-		if (ImGui::Begin("Tip of the Day", &s_show_tip, window_flags)) {
+		const bool c2_classic = is_c2() && s_options.classic_layout;
+		if (ImGui::Begin(c2_classic ? "Did you know...###tip" : "Tip of the Day###tip", &s_show_tip, window_flags)) {
 			ImGui::PushTextWrapPos(ImGui::GetFontSize() * 26);
 			ImGui::TextUnformatted(s_tips[s_tip_index % s_tips.size()].c_str());
 			ImGui::PopTextWrapPos();
 			ImGui::Separator();
-			ImGui::Checkbox("Tips at start-up", &s_options.show_tips_on_startup);
+			ImGui::Checkbox(c2_classic ? "Show Tips on StartUp" : "Tips at start-up", &s_options.show_tips_on_startup);
 			ImGui::SameLine();
-			if (ImGui::Button("Next")) {
+			if (ImGui::Button(c2_classic ? "Next Tip" : "Next")) {
 				s_tip_index = (s_tip_index + 1) % s_tips.size();
 			}
 			ImGui::SameLine();
@@ -3432,7 +4401,20 @@ void draw_dialogs() {
 
 	if (s_show_about) {
 		centre();
-		if (ImGui::Begin("About Creatures", &s_show_about, window_flags)) {
+		if (ImGui::Begin(is_c2() ? "About Creatures 2###about" : "About Creatures###about", &s_show_about, window_flags)) {
+			if (is_c2()) {
+				// the original's box (C2-UI-061), then this engine
+				if (const auto* title = UIImages::bitmap("Title.bmp")) {
+					const float fit = std::min(1.0f, 320.f / static_cast<float>(title->width));
+					const ImVec2 at = ImGui::GetCursorScreenPos();
+					ImGui::Dummy(ImVec2(static_cast<float>(title->width) * fit, static_cast<float>(title->height) * fit));
+					UIImages::draw_bitmap(ImGui::GetWindowDrawList(), title, at, fit);
+				}
+				ImGui::TextUnformatted("Creatures 2");
+				ImGui::Text("Copyright %s", GameText::line(GameText::Original{34, 0xfb36353454ad759eull}, "Creature Labs and Gameware").c_str());
+				ImGui::Text("%s 16", GameText::line(GameText::Original{24, 0xe6dc1f22557aeb26ull}, "Norn limit:").c_str());
+				ImGui::Separator();
+			}
 			ImGui::TextUnformatted("LibreC2e (opencreatures1)");
 			ImGui::TextUnformatted("An open-source engine for Creatures (1996), built on openc2e and LibreCreatures.");
 			ImGui::TextUnformatted("Creatures and its artwork belong to their copyright holders.");
@@ -3452,14 +4434,18 @@ void draw_dialogs() {
 	if (s_show_add_place) {
 		centre();
 		static char name[32] = "";
-		if (ImGui::Begin("Add a place", &s_show_add_place, window_flags)) {
+		const bool c2_place = is_c2() && s_options.classic_layout; // C2-UI-062
+		if (ImGui::Begin(c2_place ? "Add Favourite Place###addplace" : "Add a place###addplace", &s_show_add_place, window_flags)) {
+			if (c2_place) {
+				ImGui::TextUnformatted("Name this place:");
+			}
 			if (ImGui::IsWindowAppearing()) {
 				ImGui::SetKeyboardFocusHere();
 			}
 			ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
-			const bool entered = ImGui::InputTextWithHint("##place", "Name this view", name, sizeof(name), ImGuiInputTextFlags_EnterReturnsTrue);
+			const bool entered = ImGui::InputTextWithHint("##place", c2_place ? "" : "Name this view", name, sizeof(name), ImGuiInputTextFlags_EnterReturnsTrue);
 			ImGui::BeginDisabled(!name[0]);
-			if ((ImGui::Button("Add") || entered) && name[0]) {
+			if ((ImGui::Button(c2_place ? "OK" : "Add") || entered) && name[0]) {
 				add_favourite_place(name);
 				name[0] = '\0';
 				s_show_add_place = false;
@@ -3476,14 +4462,30 @@ void draw_dialogs() {
 	if (s_show_remove_place) {
 		centre();
 		static int chosen = -1;
-		if (ImGui::Begin("Remove a place", &s_show_remove_place, window_flags)) {
+		const bool c2_place = is_c2() && s_options.classic_layout;
+		if (ImGui::Begin(c2_place ? "Remove Favourite Place###removeplace" : "Remove a place###removeplace", &s_show_remove_place, window_flags)) {
 			auto& places = g_engine_context.world->favorite_places;
 			for (int i = 0; i < static_cast<int>(places.size()); ++i) {
 				if (!places[static_cast<size_t>(i)].name.empty() && ImGui::Selectable(places[static_cast<size_t>(i)].name.c_str(), chosen == i)) {
 					chosen = i;
 				}
 			}
-			if (ImGui::Button("Remove") && chosen >= 0) {
+			if (c2_place && chosen >= 0 && static_cast<size_t>(chosen) < places.size()) {
+				// "Are you sure...", then the rest move up one (C2-UI-088)
+				ImGui::TextWrapped("%s %s?", GameText::line(GameText::Original{47, 0xab3b6cd180c356e7ull}, "Remove the favourite place").c_str(), places[static_cast<size_t>(chosen)].name.c_str());
+				if (ImGui::Button("Yes")) {
+					for (size_t i = static_cast<size_t>(chosen); i + 1 < places.size(); ++i) {
+						places[i] = places[i + 1];
+					}
+					places.back() = {};
+					chosen = -1;
+				}
+				ImGui::SameLine();
+				if (ImGui::Button("No")) {
+					chosen = -1;
+				}
+				ImGui::SameLine();
+			} else if (!c2_place && ImGui::Button("Remove") && chosen >= 0) {
 				places[static_cast<size_t>(chosen)] = {};
 				chosen = -1;
 			}
@@ -3587,7 +4589,7 @@ void draw_dialogs() {
 				else try {
 					Kits::flush_records();
 					if (creating) {
-						if (save_world_now()) { request_world_load("Eden.sfc", file); open = false; }
+						if (save_world_now()) { request_world_load(is_c2() ? "World.sfc" : "Eden.sfc", file); open = false; }
 					} else {
 						save_world(file);
 						set_world_file_name(file); // change the active slot only after success
@@ -3644,8 +4646,49 @@ bool type_into_blackboard() {
 // shown in its thought cloud, up to 24 characters (batch 4); Backspace deletes; Enter says it,
 // Escape cancels. Up brings back the last thing said (not in the original).
 
+// Creatures 2 classic says at most one sentence per 10 ticks, and not while paused (C2-UI-074)
+bool c2_say_allowed() {
+	static uint32_t last = 0;
+	static bool any = false;
+	const uint32_t now = g_engine_context.world->tick;
+	if (s_paused || (any && now - last < 10)) {
+		return false;
+	}
+	last = now;
+	any = true;
+	return true;
+}
+
+// Creatures 2 classic: typed characters go straight into the sentence, with no Enter first; it
+// shows in the Speech History box and over the hand, and Enter says it (C2-UI-041, 073, 074)
+bool type_into_c2_sentence() {
+	auto& io = ImGui::GetIO();
+	if (io.WantTextInput || io.KeyCtrl || io.KeySuper) {
+		return false;
+	}
+	size_t length = std::strlen(s_sentence);
+	for (ImWchar c : io.InputQueueCharacters) {
+		if (c >= 32 && c < 127 && length + 1 < sizeof(s_sentence)) {
+			s_sentence[length++] = static_cast<char>(c);
+			s_sentence[length] = '\0';
+		}
+	}
+	if (ImGui::IsKeyPressed(ImGuiKey_Backspace) && length > 0) {
+		s_sentence[--length] = '\0';
+	}
+	if ((ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) && length > 0 && c2_say_allowed()) {
+		fmt::print("INFO [Speech] the hand says {:?}\n", std::string(s_sentence));
+		say(s_sentence);
+		s_sentence[0] = '\0';
+	}
+	return false; // printable keys are never shortcuts, and the rest still work
+}
+
 bool type_into_hand() {
 	auto& io = ImGui::GetIO();
+	if (is_c2() && s_options.classic_layout) {
+		return type_into_c2_sentence();
+	}
 	if (!s_hand_typing) {
 		if (s_touch_typing_requested || (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Enter, false) && !io.KeyCtrl && !io.KeySuper)) {
 			s_touch_typing_requested = false;
@@ -3693,6 +4736,8 @@ bool type_into_hand() {
 
 void handle_shortcuts() {
 	auto& io = ImGui::GetIO();
+	g_engine_context.viewport->c2_keys = is_c2() && s_options.classic_layout;
+	g_engine_context.viewport->scroll_fast = io.KeyShift;
 	if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && (s_show_open || s_show_save_as || s_show_new)) {
 		s_show_open = s_show_save_as = s_show_new = false;
 		return;
@@ -3705,6 +4750,28 @@ void handle_shortcuts() {
 		return;
 	}
 	const bool ctrl = io.KeyCtrl || io.KeySuper;
+	if (is_c2() && s_options.classic_layout) {
+		// Creatures 2's accelerators (C2-UI-040, 041): F1 help, F7 to F10 the toolbars, F11 the
+		// status bar, F12 full screen, Tab the next creature, Ctrl+S the last sentence again;
+		// printable keys are never shortcuts
+		if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) s_show_help = true;
+		if (ImGui::IsKeyPressed(ImGuiKey_F7, false)) s_options.standard_bar = !s_options.standard_bar;
+		if (ImGui::IsKeyPressed(ImGuiKey_F8, false)) s_options.pointer_bar = !s_options.pointer_bar;
+		if (ImGui::IsKeyPressed(ImGuiKey_F9, false)) s_options.applets_bar = !s_options.applets_bar;
+		if (ImGui::IsKeyPressed(ImGuiKey_F10, false)) s_options.favourites_bar = !s_options.favourites_bar;
+		if (ImGui::IsKeyPressed(ImGuiKey_F11, false)) s_options.show_status_bar = !s_options.show_status_bar;
+		if (ImGui::IsKeyPressed(ImGuiKey_F12, false)) {
+			int count = 0;
+			SDL_Window** windows = SDL_GetWindows(&count);
+			if (windows && count > 0) {
+				SDL_SetWindowFullscreen(windows[0], !(SDL_GetWindowFlags(windows[0]) & SDL_WINDOW_FULLSCREEN));
+			}
+			SDL_free(windows);
+		}
+		if (ImGui::IsKeyPressed(ImGuiKey_Tab, false)) next_creature(1);
+		if (ctrl && ImGui::IsKeyPressed(ImGuiKey_S, false) && !s_last_sentence.empty() && c2_say_allowed()) say(s_last_sentence);
+		return;
+	}
 	if (ctrl && ImGui::IsKeyPressed(ImGuiKey_N, false)) {
 		s_show_new = true;
 	}
@@ -3782,11 +4849,18 @@ void load_options() {
 		if (key == "toolbar") s_options.show_toolbar = value;
 		if (key == "status_bar") s_options.show_status_bar = value;
 		if (key == "track_norn") s_options.track_norn = value;
+		if (key == "standard_bar") s_options.standard_bar = value;
+		if (key == "pointer_bar") s_options.pointer_bar = value;
+		if (key == "applets_bar") s_options.applets_bar = value;
+		if (key == "favourites_bar") s_options.favourites_bar = value;
+		if (key == "text_labels") s_options.text_labels = value;
+		if (key == "developer_menus") s_options.developer_menus = value;
 		if (key == "editing") s_options.pick_up_creatures = value;
 		if (key == "show_tips") s_options.show_tips_on_startup = value;
 		if (key == "script_errors") s_options.show_script_errors = value;
 		if (key == "speech") g_creature_speech_audible = value;
 		if (key == "smooth_scrolling") g_engine_context.viewport->smooth_scrolling = value;
+		if (key == "smooth_motion") g_engine_context.viewport->smooth_motion = value;
 		if (key == "classic_layout") s_options.classic_layout = value;
 		if (key == "food_for_population") s_options.food_for_population = value;
 		if (key == "sound_in_background") s_options.sound_in_background = value;
@@ -3808,11 +4882,18 @@ void save_options() {
 	out << "toolbar=" << s_options.show_toolbar << "\n";
 	out << "status_bar=" << s_options.show_status_bar << "\n";
 	out << "track_norn=" << s_options.track_norn << "\n";
+	out << "standard_bar=" << s_options.standard_bar << "\n";
+	out << "pointer_bar=" << s_options.pointer_bar << "\n";
+	out << "applets_bar=" << s_options.applets_bar << "\n";
+	out << "favourites_bar=" << s_options.favourites_bar << "\n";
+	out << "text_labels=" << s_options.text_labels << "\n";
+	out << "developer_menus=" << s_options.developer_menus << "\n";
 	out << "editing=" << s_options.pick_up_creatures << "\n";
 	out << "show_tips=" << s_options.show_tips_on_startup << "\n";
 	out << "script_errors=" << s_options.show_script_errors << "\n";
 	out << "speech=" << g_creature_speech_audible << "\n";
 	out << "smooth_scrolling=" << g_engine_context.viewport->smooth_scrolling << "\n";
+	out << "smooth_motion=" << g_engine_context.viewport->smooth_motion << "\n";
 	out << "classic_layout=" << s_options.classic_layout << "\n";
 	out << "food_for_population=" << s_options.food_for_population << "\n";
 	out << "sound_in_background=" << s_options.sound_in_background << "\n";
@@ -3876,6 +4957,18 @@ void draw() {
 	if (ImGui::IsKeyPressed(ImGuiKey_Comma, false) && (ImGui::GetIO().KeyCtrl || ImGui::GetIO().KeySuper)) {
 		s_show_preferences = true;
 	}
+    if (const char* mode = std::getenv("OPENC1_TEST_LOCATOR")) {
+        static bool checked = false;
+        s_options.classic_layout = std::string(mode) == "classic";
+        if (!checked) {
+            for (auto* obj : *g_engine_context.objects) if (auto* norn = obj->as_creature(); norn && !norn->dead) {
+                select_creature(*norn);
+                norn->say("Hello norn", 100);
+                checked = true;
+                break;
+            }
+        }
+    }
 	UIStyle::set_classic(s_options.classic_layout);
 	// While paused the normal pointer shows everywhere, as in the original (batch 6, Q10), so the
 	// menus, dialogs and kits are easy to use; the hand still follows it for placing objects.
@@ -3929,7 +5022,9 @@ void draw() {
 	{
 		static std::string shown_title;
 		auto* c = selected_creature();
-		const std::string title = c ? "Creatures - " + creature_label(*c) : "Creatures";
+		// Creatures 2: "Creatures 2 - name" (C2-UI-001, 096)
+		const std::string game = is_c2() ? "Creatures 2" : "Creatures";
+		const std::string title = c ? game + " - " + (is_c2() && !c->history_name.empty() && c->history_name != "<UnNamed>" ? c->history_name : creature_label(*c)) : game;
 		if (title != shown_title) {
 			shown_title = title;
 			int count = 0;
@@ -4042,6 +5137,7 @@ void draw() {
 	// below the clock, and above the medallions on the modern bar
 	Kits::set_panel(s_options.kits_in_panel, s_options.classic_layout ? top : top + ImGui::GetFrameHeight() * 2.2f, s_options.classic_layout ? bottom : ImGui::GetIO().DisplaySize.y - s_tray_bottom);
 	draw_trays();
+	C2Fixes::draw_window(&s_show_c2_rules);
 	Kits::draw_windows();
 	Wolfling::draw_windows();
 	Family::draw_windows();
@@ -4201,6 +5297,11 @@ void show_startup_tip() {
 	if (s_options.show_tips_on_startup) {
 		open_tip();
 	}
+}
+
+// Celsius or Fahrenheit, as the system measures (the kits' temperatures too)
+bool metric_units() {
+	return uses_metric();
 }
 
 } // namespace GameUI

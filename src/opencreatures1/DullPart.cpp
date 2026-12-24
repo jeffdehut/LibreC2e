@@ -95,6 +95,12 @@ const std::string& DullPart::animation_string() const {
 	return animation_string_;
 }
 
+void DullPart::restore_animation(uint8_t animation_frame, std::string animation_string) {
+	has_animation_ = true;
+	animation_frame_ = animation_frame;
+	animation_string_ = std::move(animation_string);
+}
+
 bool DullPart::has_animation() const {
 	return has_animation_;
 }

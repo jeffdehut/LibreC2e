@@ -32,9 +32,16 @@ struct Bitmap {
 	int32_t height = 0;
 };
 const Bitmap* bitmap(const std::string& path);
+// one frame of a sprite file (.s16), for interface windows including kit windows
+// (corner_key: the frame's top-left colour is see-through, as some kit overlays)
+const Bitmap* bitmap_frame(const std::string& path, int32_t frame, bool corner_key = false);
+// Whether a point of that frame (pixels from its top-left) is a drawn pixel: not 0, or with
+// corner_key not the top-left colour. False outside the frame or if it can't be read.
+bool frame_solid_at(const std::string& path, int32_t frame, bool corner_key, int32_t x, int32_t y);
 // a bitmap resource from a Windows program in the game's folder (e.g. Creatures.exe's
-// toolbar strip, resource 128)
-const Bitmap* exe_bitmap(const std::string& program, int resource_id);
+// toolbar strip, resource 128). 24-bit pictures always, and 4- and 8-bit ones with
+// corner_key, have their top-left colour see-through (else palette entry 0 is).
+const Bitmap* exe_bitmap(const std::string& program, int resource_id, bool corner_key = false);
 // Pictures are made for the main window unless another renderer is set (classic mode's kit
 // windows set their own while they draw). forget_renderer frees a closed window's pictures.
 void set_target_renderer(SDL_Renderer* renderer);
@@ -44,6 +51,9 @@ void forget_renderer(SDL_Renderer* renderer);
 const Bitmap* indexed_image(const std::string& key, int32_t width, int32_t height, const std::vector<uint8_t>& pixels);
 // Draws part of a bitmap (all of it by default) at a screen position, scaled.
 void draw_bitmap(ImDrawList* draw, const Bitmap* bitmap, ImVec2 pos, float scale, Rect2i part = {0, 0, 0, 0});
+
+// Exact whole-frame placement for world overlays; preserves transparent sprite edges.
+bool draw_sprite_frame(ImDrawList*, const ImageGallery&, int32_t frame, ImVec2 position, float scale, ImU32 tint = IM_COL32_WHITE);
 
 // A creature's face, from its head part looking at the camera.
 bool creature_portrait(const Creature& creature, float height);
@@ -82,6 +92,13 @@ WorldView& creatures_view();
 // handed over as 8-bit pixels in the game's palette (rows top to bottom).
 using PhotoCallback = void (*)(int32_t width, int32_t height, const std::vector<uint8_t>& pixels);
 void request_photo(Rect2i world_rect, PhotoCallback callback);
+// The same as 24-bit colour (rows top to bottom, red green blue), for Creatures 2's albums
+using PhotoRgbCallback = void (*)(int32_t width, int32_t height, const std::vector<uint8_t>& rgb);
+void request_photo_rgb(Rect2i world_rect, PhotoRgbCallback callback);
+// A 24-bit colour picture as a texture, cached under a key
+// 16-bit 5-6-5 pixels, 0 see-through (a cob's thumbnail)
+const Bitmap* rgb565_image(const std::string& key, int32_t width, int32_t height, const std::vector<uint16_t>& pixels);
+const Bitmap* rgb_image(const std::string& key, int32_t width, int32_t height, const std::vector<uint8_t>& rgb);
 // takes any photo asked for; call while drawing the world, before the main view
 void take_requested_photo(RenderSystem& system);
 

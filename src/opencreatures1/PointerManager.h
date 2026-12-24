@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include "objects/ObjectHandle.h"
 
 #include <stdint.h>
@@ -23,6 +25,10 @@ class PointerManager {
 	float m_carried_offset_x = 0;
 	float m_carried_offset_y = 0;
 
+	void update_hand_pose(Object& hand);
+	bool m_was_holding = false;
+	ObjectHandle m_last_held;
+
 	void pick_up(ObjectHandle object, float object_x, float object_y);
 
 	// The hand's own animation scripts (events 50-54: activate 1, activate 2, deactivate,
@@ -34,6 +40,7 @@ class PointerManager {
 	// Shift + left-click grabs any object to drag it freely. The interface sets shift_down.
 	bool m_editing = false;
 	bool m_shift_down = false;
+	bool m_push_hand = false; // Creatures 2: a click shoves a creature instead of teaching it
 	// set while m_edited_object was grabbed with Shift (it stays where it's let go)
 	bool m_edit_free = false;
 	// set while the mouse is over the interface rather than the world
@@ -45,6 +52,15 @@ class PointerManager {
 	float m_screeny;
 
 	PointerManager() {}
+	// The hand's throw (C2-UI-112): the original takes the mouse's movement between its last two
+	// move messages, at most 50 either way. A modern mouse sends hundreds a second, a pixel or two
+	// apart, so here it is the hand's speed over the last tick (90 ms), in pixels per tick.
+	struct HandSample { double time; float x, y; };
+	std::vector<HandSample> m_hand_samples;
+	float m_move_dx = 0, m_move_dy = 0; // set by a test instead of the samples when not 0
+	bool m_have_move = false;
+	void throw_speed(int32_t& vx, int32_t& vy) const;
+
 	void update();
 	void handle_event(const BackendEvent& event);
 };

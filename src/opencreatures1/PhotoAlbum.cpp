@@ -142,7 +142,7 @@ void save(const std::string& moniker, const std::vector<Photo>& photos) {
     write_persistent_file(album_path(moniker), out.data(), out.size());
 }
 
-bool take_photo(Creature& c) {
+bool frame_creature(Creature& c, Rect2i& rect) {
 	// "dde: panc": the view jumps to the creature, centred, its ground at 5/8 of the height
 	auto& viewport = *g_engine_context.viewport;
 	auto camera = viewport.get_main_camera_rect();
@@ -151,7 +151,7 @@ bool take_photo(Creature& c) {
 	camera = viewport.get_main_camera_rect();
 	// "dde: pict": a 120 x 140 picture centred on the creature, which must be in the view
 	auto b = c.get_bbox();
-	Rect2i rect{static_cast<int32_t>(b.x + b.width / 2) - PHOTO_WIDTH / 2, static_cast<int32_t>(b.y + b.height / 2) - PHOTO_HEIGHT / 2, PHOTO_WIDTH, PHOTO_HEIGHT};
+	rect = Rect2i{static_cast<int32_t>(b.x + b.width / 2) - PHOTO_WIDTH / 2, static_cast<int32_t>(b.y + b.height / 2) - PHOTO_HEIGHT / 2, PHOTO_WIDTH, PHOTO_HEIGHT};
 	int32_t rx = rect.x - camera.x;
 	if (rx < -CREATURES1_WORLD_WIDTH / 2) {
 		rx += CREATURES1_WORLD_WIDTH;
@@ -161,6 +161,14 @@ bool take_photo(Creature& c) {
 	const int32_t ry = rect.y - camera.y;
 	if (rx < 0 || ry < 0 || rx + rect.width > camera.width || ry + rect.height > camera.height) {
 		s_status = "Couldn't fit the creature in the picture.";
+		return false;
+	}
+	return true;
+}
+
+bool take_photo(Creature& c) {
+	Rect2i rect;
+	if (!frame_creature(c, rect)) {
 		return false;
 	}
 	s_pending_moniker = c.moniker;

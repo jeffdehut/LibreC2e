@@ -96,6 +96,21 @@ bool skeleton_facing_for_pose_char(char c, CreatureFacing* facing) {
 	}
 }
 
+// Creatures 2's planes (C2-REND-035): a starting offset per facing and chain (head, first leg,
+// second leg, first arm, second arm, tail), growing one step further from zero along the chain
+// (-1 for a negative start, +1 otherwise). Side-on, the tail is level with the body, not behind it.
+int32_t skeleton_z_offset_c2(CreatureLimbChain chain, size_t index_in_chain, CreatureFacing facing) {
+	static const int32_t START[4][6] = {
+		{+2, -1, +1, -1, +2, 0}, // FACING_RIGHT (C2 facing 2)
+		{+2, +1, -1, +2, -1, 0}, // FACING_LEFT (3)
+		{+3, -1, -1, +1, +1, -1}, // FACING_CAMERA (1, towards)
+		{+3, -1, -1, -1, -1, +1}, // FACING_AWAY (0)
+	};
+	const int32_t start = START[static_cast<size_t>(facing)][static_cast<size_t>(chain)];
+	const int32_t step = static_cast<int32_t>(index_in_chain);
+	return start < 0 ? start - step : start + step;
+}
+
 int32_t skeleton_z_offset(CreatureLimbChain chain, size_t index_in_chain, CreatureFacing facing) {
 	const int32_t depth = static_cast<int32_t>(index_in_chain) + 1;
 	// which side of the body is nearer the camera

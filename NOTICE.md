@@ -1,7 +1,7 @@
 # Licensing notice
 
 LibreC2e combines code under different licences. The program as a whole, in particular the
-Creatures 1 engine (`opencreatures1`), is distributed under the **GNU General Public
+Creatures 1 and Creatures 2 engine (`opencreatures1`), is distributed under the **GNU General Public
 License, version 3** ([`LICENSE`](LICENSE)).
 
 | Part | Licence | Where |
@@ -17,7 +17,7 @@ the GPL.
 
 ## The game itself
 
-No part of *Creatures* is included: no executables, pictures, sounds, worlds, genomes,
+No part of *Creatures* or *Creatures 2* is included: no executables, pictures, sounds, worlds, genomes,
 scripts or text. LibreC2e needs a player's own installation and reads the game's files from
 it at runtime.
 
@@ -27,6 +27,14 @@ it at runtime.
 - Corrections to the shipped world's scripts identify each original script by its length and
   an FNV-1a fingerprint, and rebuild the corrected script from the player's copy. See
   `third_party/librecreatures/C1WorldScriptFixes.h`.
+- Corrections to Creatures 2's scripts find each passage they change by its length and the
+  same rolling hash, and build the corrected text from pieces of the player's copy and a
+  few commands of our own. See `src/opencreatures1/C2ScriptFixes.cpp`. Tests that need the
+  game's own files read them from the player's installation (`OPENC1_GAME_DATA`,
+  `OPENC2_GAME_DATA`).
+- The Creatures 2 engine was written from behaviour descriptions (the specification
+  chapters its comments cite), not from the original program's code. Those documents are
+  not part of this repository.
 - Higher-resolution sprites (LibreCreatures' `NAME@2x.s32` files) are only ever read from
   the player's own folders. None are included, and git ignores `.s32` files.
 

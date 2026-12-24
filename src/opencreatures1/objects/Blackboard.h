@@ -26,7 +26,9 @@ struct Blackboard : CompoundObject {
 	uint8_t alias_color = 0;
 	int8_t text_x_position = 0;
 	int8_t text_y_position = 0;
-	std::array<BlackboardWord, 16> words;
+	// 16 in Creatures 1, 48 in Creatures 2 (C2-CMD-046)
+	std::array<BlackboardWord, 48> words;
+	size_t word_count = 16;
 	static constexpr size_t MAX_WORD = 10;
 
 	// engine data

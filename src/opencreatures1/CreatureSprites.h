@@ -29,7 +29,11 @@ enum class CreatureBodyRegion {
 // back to the nearest younger age, e.g. the Santa breed only has baby-sized sprites.
 std::string creature_body_part_sprite(char part, int sex_digit, int age, int breed);
 
+// Re-read body-part headers on the next lookup after installing/replacing a breed.
+void refresh_creature_sprite_metadata();
+
 // The 12 body-part sprite names making up this creature's sprite file. Breeds are
 // chosen per body region so the joined sprites match the image sizes recorded in the
 // creature's saved gallery.
-std::vector<std::string> creature_body_part_sprites_for_saved_gallery(const sfc::CreatureV1& creature);
+// `genome`: the creature's genome file, if it isn't in the Genetics folder yet (an import).
+std::vector<std::string> creature_body_part_sprites_for_saved_gallery(const sfc::CreatureV1& creature, const std::vector<uint8_t>* genome = nullptr);

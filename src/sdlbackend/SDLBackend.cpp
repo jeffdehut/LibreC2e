@@ -807,11 +807,20 @@ void SDLBackend::run(std::function<bool()> update_callback) {
 		ImGui::Render();
 		ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
 
-		// debugging: OPENC2E_SCREENSHOT=<file.bmp> saves frame OPENC2E_SCREENSHOT_FRAME (default 100)
+		// debugging: OPENC2E_SCREENSHOT=<file.bmp> saves frame OPENC2E_SCREENSHOT_FRAME (default 100), or
+		// with OPENC2E_SCREENSHOT_EVERY=<n> every nth frame as <file>-<frame>.bmp
 		static int frame_number = 0;
 		if (const char* shot = std::getenv("OPENC2E_SCREENSHOT")) {
 			const char* at = std::getenv("OPENC2E_SCREENSHOT_FRAME");
-			if (++frame_number == (at ? std::atoi(at) : 100)) {
+			const char* every = std::getenv("OPENC2E_SCREENSHOT_EVERY");
+			++frame_number;
+			if (every && std::atoi(every) > 0 && frame_number % std::atoi(every) == 0) {
+				// a sequence: <file>-<frame>.bmp
+				if (SDL_Surface* surface = SDL_RenderReadPixels(renderer, nullptr)) {
+					SDL_SaveBMP(surface, (std::string(shot) + "-" + std::to_string(frame_number) + ".bmp").c_str());
+					SDL_DestroySurface(surface);
+				}
+			} else if (frame_number == (at ? std::atoi(at) : 100)) {
 				if (SDL_Surface* surface = SDL_RenderReadPixels(renderer, nullptr)) {
 					SDL_SaveBMP(surface, shot);
 					SDL_DestroySurface(surface);

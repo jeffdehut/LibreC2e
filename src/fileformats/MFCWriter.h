@@ -24,6 +24,7 @@ class MFCWriter {
 	void ascii_mfcstring(const std::string&);
 	void ascii_nullterminated(const std::string&, size_t);
 	void win1252_mfcstring(const std::string&);
+	void raw_mfcstring(const std::string&);
 
 	void size_u8(ResizableContainerView out);
 	void size_u16(ResizableContainerView out);
@@ -64,7 +65,7 @@ class MFCWriter {
 	struct ClassInfo {
 		std::string name;
 		int schema_number;
-		uint16_t pid = 0;
+		uint32_t pid = 0;
 		bool (*isfunc)(const std::type_info& type);
 		void (*writefunc)(MFCObject*, MFCWriter&);
 	};
@@ -74,6 +75,6 @@ class MFCWriter {
 	Writer& m_out;
 
 	std::map<std::type_index, ClassInfo> m_classregistry;
-	std::map<const MFCObject*, uint16_t> m_pids;
-	uint16_t m_next_pid = 1;
+	std::map<const MFCObject*, uint32_t> m_pids;
+	uint32_t m_next_pid = 1;
 };

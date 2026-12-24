@@ -6,6 +6,8 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -18,13 +20,13 @@ class Object;
 // changed. A recording (a .c1rec file) holds everything it needs to be watched with the game:
 // the game's own sprites by name (checked against GOG's list of the installation's files, so
 // each Norn is rebuilt from its body parts and colours), and the pictures of any others (from
-// COBs, or changed) in full; what was drawn each tick; every creature's state every 16 ticks
+// COBs, or changed) in full; sampled pictures; every creature's sampled state
 // (chemicals, brain, what it was doing and looking at); what happened (births, deaths, eggs,
 // speech); and the whole world now and then, as a saved world. The world's time is the tick,
 // so its day and night play back too.
 //
 // The file (all numbers little-endian; "var" is a LEB128 number, "svar" a zigzag one):
-//   "C1REC\r\n\x1a", u32 version (2; 1 kept every sprite's pictures), u32 0
+//   "C1REC\r\n\x1a", u32 version (3; reads versions 1 and 2), u32 0
 //   chunks: u32 type, u32 stored size, u32 size inflated, u32 first tick, then the chunk's
 //     bytes deflated (zlib). Types:
 //     INFO  var n, n x (string key, string value); strings are var length + UTF-8
@@ -41,13 +43,16 @@ class Object;
 //           (version 2 adds what it's paying attention to and where it's heading)
 //     EVNT  var n, n x (var tick, u8 kind, u32 creature, string text)
 //     SNAP  the whole world, as a saved world (.sfc)
+//     DLTA  version 3: u32 base tick, var result size, copy/literal runs. Each
+//           run is var (length * 2 + copy flag), then var source offset for a copy
+//           or length literal bytes. At most 11 patches between complete SNAPs.
 //     INDX  every chunk: var n, n x (u32 type, var tick, var last tick, var offset)
 //   at the end, "C1RECEND" and u64 the INDX chunk's offset. A recording cut short (the game
 //   stopped) has no index; it's read chunk by chunk instead.
 //   A tick's picture: var tick (after the run's first), var changed, each u32 owner, var part,
-//   u8 what changed (1 sprite, 2 frame, 4 x, 8 y, 16 plane, 32 new), then those (var sprite,
+//   u8 what changed (1 sprite, 2 frame, 4 x, 8 y, 16 plane, 32 new, 64 layer in version 3), then those (var sprite,
 //   var frame, svar x and y in sixteenths of a pixel and svar plane, the last three as
-//   differences); var removed, each u32 owner, var part; var owners, each u32 owner, u8 kind
+//   differences; layer is svar absolute); var removed, each u32 owner, var part; var owners, each u32 owner, u8 kind
 //   (Owner::Kind), u8 family, genus, species.
 namespace Recording {
 
@@ -67,6 +72,7 @@ struct Item {
 	int32_t frame = 0;
 	float x = 0, y = 0;
 	int32_t z = 0;
+	int32_t layer = 0;
 };
 
 // a sprite file as the world drew it: its pictures, or (from_game) the game's own files to
@@ -113,7 +119,7 @@ struct Event {
 
 bool recording();
 // starts recording to a file (stopping any recording first); throws if it can't be written
-void start(const std::filesystem::path& file);
+void start(const std::filesystem::path& file, bool compact = true);
 void stop();
 const std::filesystem::path& file();
 // ticks recorded so far, and the file's size
@@ -125,8 +131,17 @@ uint64_t bytes_written();
 bool begin_capture();
 extern bool g_capturing;
 void set_owner(const Object&);
-void note(const ImageGallery& gallery, int32_t frame, float x, float y, int32_t z);
+void note(const ImageGallery& gallery, int32_t frame, float x, float y, int32_t z, int32_t layer = 0);
 void end_capture();
+// Observe life events every simulation tick, independently of visual sampling.
+void tick_events();
+
+// Offline conversion, independent of a loaded game. Never replaces an existing output.
+struct ConversionStats {
+    uint64_t input_bytes = 0, output_bytes = 0, pictures = 0, samples = 0, checkpoints = 0, events = 0;
+};
+ConversionStats convert_copy(const std::filesystem::path& input, const std::filesystem::path& output,
+    bool compact = true, const std::function<void(uint64_t, uint64_t)>& progress = {});
 
 // --- reading a recording ---
 
@@ -159,6 +174,7 @@ class Player {
 	std::vector<uint8_t> world_at(uint32_t tick, uint32_t* at = nullptr);
 
   private:
+	friend ConversionStats convert_copy(const std::filesystem::path&, const std::filesystem::path&, bool, const std::function<void(uint64_t, uint64_t)>&);
 	struct Chunk {
 		uint32_t type, tick, last;
 		uint64_t offset;
@@ -170,11 +186,14 @@ class Player {
 	void decode_creatures(const Chunk&);
 
 	std::filesystem::path m_file;
-	std::vector<uint8_t> m_bytes;
+	mutable std::ifstream m_input;
+	uint64_t m_file_size = 0;
+	std::vector<uint8_t> read_bytes(uint64_t offset, size_t size) const;
 	std::map<std::string, std::string> m_info;
 	std::vector<Asset> m_assets;
 	std::vector<Event> m_events;
 	std::vector<Chunk> m_views, m_samples, m_worlds;
+	std::vector<Chunk> m_chunks;
 	std::map<uint32_t, Owner> m_owners;
 	uint32_t m_first = 0, m_last = 0, m_version = 0;
 	// the two runs decoded last (a picture per recorded tick), and the creature run

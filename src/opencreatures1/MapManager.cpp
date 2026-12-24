@@ -36,7 +36,7 @@ void MapManager::render(RenderSystem& rendersystem) const {
 		LAYER_BACKGROUND);
 	// the higher-resolution tiles over it (each where its 1x tile is), those in view asked for
 	// first so they're decoded first
-	if (HdArt::enabled() && background.width(0) == 58 * 144) {
+	if (HdArt::enabled() && !is_c2() && background.width(0) == 58 * 144) {
 		const auto& camera = g_engine_context.viewport->get_main_camera_rect();
 		const int32_t first = camera.x / 144, last = (camera.x + camera.width) / 144 + 1;
 		std::vector<int32_t> order;

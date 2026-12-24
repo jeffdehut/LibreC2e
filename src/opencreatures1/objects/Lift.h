@@ -52,6 +52,9 @@ struct Lift : Vehicle {
 	// each arrival), as the original saves them
 	int32_t answering_call = -1;
 	uint8_t call_checks_to_skip = 0;
+	// Creatures 2's `lacb`: the bottom of the cabin stops level with a floor, or by default the
+	// bottom of the lift (C2-CMD-044). Creatures 1's lifts always use the cabin.
+	bool align_cabin = true;
 
 	void serialize(SFCContext&, sfc::LiftV1*);
 };

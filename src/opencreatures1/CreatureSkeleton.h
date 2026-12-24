@@ -69,6 +69,7 @@ bool skeleton_facing_for_pose_char(char c, CreatureFacing* facing);
 
 // Z-order offset of each part relative to the body, by facing. Matches saved worlds when
 // facing right: the left limbs are behind the body and the right limbs and head in front.
+int32_t skeleton_z_offset_c2(CreatureLimbChain chain, size_t index_in_chain, CreatureFacing facing);
 int32_t skeleton_z_offset(CreatureLimbChain chain, size_t index_in_chain, CreatureFacing facing);
 
 // Applies a pose string (see Creature::set_pose_string) to the frames in `pose`. `facing`

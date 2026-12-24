@@ -1,4 +1,5 @@
 #include "Recording.h"
+#include "RecordingCompression.h"
 
 #include "EngineContext.h"
 #include "ImageGallery.h"
@@ -42,11 +43,9 @@ namespace {
 
 constexpr char MAGIC[8] = {'C', '1', 'R', 'E', 'C', '\r', '\n', '\x1a'};
 constexpr char END[8] = {'C', '1', 'R', 'E', 'C', 'E', 'N', 'D'};
-constexpr uint32_t VERSION = 2;
-// a picture run lasts 100 ticks, a creature run 32 samples, 16 ticks apart; the whole
-// world is saved every 3000 ticks (about five minutes)
+constexpr uint32_t VERSION = 3;
+// Independently decodable runs bound playback memory; profile controls sampling.
 constexpr uint32_t VIEW_RUN = 100;
-constexpr uint32_t SAMPLE_EVERY = 16;
 constexpr uint32_t SAMPLES_PER_RUN = 32;
 constexpr uint32_t WORLD_EVERY = 3000;
 
@@ -55,7 +54,7 @@ constexpr uint32_t fourcc(const char (&s)[5]) {
 		   static_cast<uint32_t>(static_cast<uint8_t>(s[2])) << 16 | static_cast<uint32_t>(static_cast<uint8_t>(s[3])) << 24;
 }
 constexpr uint32_t INFO = fourcc("INFO"), MAP = fourcc("MAP "), ASET = fourcc("ASET"), VIEW = fourcc("VIEW"), CREA = fourcc("CREA"),
-				   EVNT = fourcc("EVNT"), SNAP = fourcc("SNAP"), INDX = fourcc("INDX");
+				   EVNT = fourcc("EVNT"), SNAP = fourcc("SNAP"), INDX = fourcc("INDX"), DLTA = fourcc("DLTA");
 
 // --- writing and reading numbers ---
 
@@ -467,6 +466,10 @@ struct Recorder {
 
 	uint32_t first_tick = 0, last_tick = 0, last_world = 0;
 	bool started = false;
+	std::vector<uint8_t> previous_world;
+	uint32_t worlds_since_key = 0;
+	uint32_t view_every = 4, sample_every = 64, world_every = 18000;
+	uint32_t last_events_tick = UINT32_MAX;
 };
 
 std::unique_ptr<Recorder> s_rec;
@@ -544,7 +547,8 @@ uint32_t asset_for(Recorder& r, const ImageGallery& gallery, uint32_t tick) {
 		}
 		o.var(origin.files.size());
 		for (size_t i = 0; i < origin.files.size(); ++i) {
-			o.str(origin.files[i]);
+			// the game's own file, wherever this copy of it is (a library breed's "A048@key")
+			o.str(origin.files[i].substr(0, origin.files[i].find('@')));
 			o.str(md5s[i]);
 		}
 		write_chunk(r, ASET, tick, tick, o.b);
@@ -629,16 +633,36 @@ void flush_events(Recorder& r) {
 	r.events.clear();
 }
 
+void write_world_bytes(Recorder& r, uint32_t tick, const std::vector<uint8_t>& world) {
+    bool patched = false;
+    if (!r.previous_world.empty() && r.worlds_since_key < 11) {
+        const auto patch = RecordingCompression::delta(r.previous_world, world);
+        if (patch.size() < world.size() * 3 / 4) {
+            Out payload;
+            payload.u32(r.last_world);
+            payload.bytes(patch.data(), patch.size());
+            write_chunk(r, DLTA, tick, tick, payload.b);
+            ++r.worlds_since_key;
+            patched = true;
+        }
+    }
+    if (!patched) {
+        write_chunk(r, SNAP, tick, tick, world);
+        r.worlds_since_key = 0;
+    }
+    r.previous_world = world;
+    r.last_world = tick;
+}
+
 void write_world(Recorder& r, uint32_t tick) {
-	try {
-		auto sfc = sfc_dump_everything();
-		VectorWriter w;
-		sfc::write_sfc_v1_file(w, sfc);
-		write_chunk(r, SNAP, tick, tick, w.vector());
-	} catch (const std::exception& e) {
-		fmt::print("WARN [Recording] couldn't save the world into the recording: {}\n", e.what());
-	}
-	r.last_world = tick;
+    try {
+        auto sfc = sfc_dump_everything();
+        VectorWriter writer;
+        sfc::write_sfc_v1_file(writer, sfc);
+        write_world_bytes(r, tick, writer.vector());
+    } catch (const std::exception& e) {
+        fmt::print("WARN [Recording] couldn't save the world into the recording: {}\n", e.what());
+    }
 }
 
 void write_view_frame(Recorder& r, uint32_t tick) {
@@ -652,11 +676,11 @@ void write_view_frame(Recorder& r, uint32_t tick) {
 	std::vector<Key> removed;
 	auto what_changed = [](const Item& item, const Item* was) -> uint8_t {
 		if (!was) {
-			return 32 | 1 | 2 | 4 | 8 | 16;
+			return 32 | 1 | 2 | 4 | 8 | 16 | (item.layer ? 64 : 0);
 		}
 		return static_cast<uint8_t>((item.asset != was->asset ? 1 : 0) | (item.frame != was->frame ? 2 : 0) |
 									(sixteenths(item.x) != sixteenths(was->x) ? 4 : 0) | (sixteenths(item.y) != sixteenths(was->y) ? 8 : 0) |
-									(item.z != was->z ? 16 : 0));
+									(item.z != was->z ? 16 : 0) | (item.layer != was->layer ? 64 : 0));
 	};
 	for (const auto& [key, item] : r.now) {
 		auto it = r.last.find(key);
@@ -692,6 +716,7 @@ void write_view_frame(Recorder& r, uint32_t tick) {
 		if (what & 16) {
 			o.svar(static_cast<int64_t>(item->z) - (was ? was->z : 0));
 		}
+		if (what & 64) o.svar(item->layer);
 	}
 	o.var(removed.size());
 	for (const auto& key : removed) {
@@ -802,10 +827,9 @@ void write_samples(Recorder& r, uint32_t tick, const std::vector<Sample>& creatu
 void notice_events(Recorder& r, uint32_t tick) {
 	auto add = [&](uint8_t kind, uint32_t who, std::string text) { r.events.push_back({tick, kind, who, std::move(text)}); };
 	auto name_of = [](const Creature& c) { return c.history_name.empty() ? c.moniker : c.history_name; };
-	std::vector<const Creature*> all;
+	std::set<uint32_t> active_bubbles;
 	for (auto* obj : *g_engine_context.objects) {
 		if (auto* c = obj->as_creature()) {
-			all.push_back(c);
 			const uint32_t uid = uid_of(*c);
 			if (r.seen_creatures.insert(uid).second && r.started) {
 				add(Event::APPEARED, uid, name_of(*c) + " appeared");
@@ -824,6 +848,7 @@ void notice_events(Recorder& r, uint32_t tick) {
 				add(Event::EGG, 0, "An egg appeared");
 			}
 		} else if (const auto* bubble = obj->as_bubble()) {
+			active_bubbles.insert(uid_of(*obj));
 			auto& said = r.bubbles[uid_of(*obj)];
 			if (!bubble->text.empty() && bubble->text != said) {
 				said = bubble->text;
@@ -832,6 +857,10 @@ void notice_events(Recorder& r, uint32_t tick) {
 				add(Event::SAID, who ? uid_of(*who) : 0, (who ? name_of(*who) : std::string("Someone")) + ": " + bubble->text);
 			}
 		}
+	}
+	for (auto it = r.bubbles.begin(); it != r.bubbles.end();) {
+		if (!active_bubbles.count(it->first)) it = r.bubbles.erase(it);
+		else ++it;
 	}
 	if (!r.started) {
 		add(Event::STARTED, 0, "Recording started");
@@ -859,9 +888,13 @@ void write_header(Recorder& r) {
 		{"recorded", when},
 		{"first tick", std::to_string(tick)},
 		{"world width", std::to_string(CREATURES1_WORLD_WIDTH)},
-		{"world height", std::to_string(CREATURES1_WORLD_HEIGHT)},
+		{"world height", std::to_string(world_height())},
 		{"wrap width", std::to_string(g_engine_context.map->get_world_wrap_width())},
 		{"made by", "opencreatures1"},
+		{"recording profile", r.view_every == 1 ? "Full detail" : "Compact"},
+		{"visual interval ticks", std::to_string(r.view_every)},
+		{"biology interval ticks", std::to_string(r.sample_every)},
+		{"checkpoint interval ticks", std::to_string(r.world_every)},
 	};
 	info.var(entries.size());
 	for (const auto& [k, value] : entries) {
@@ -884,7 +917,7 @@ void write_header(Recorder& r) {
 	asset_for(r, g_engine_context.map->get_background(), tick);
 }
 
-void finish(Recorder& r) {
+bool finish(Recorder& r) {
 	try {
 		flush_view(r);
 		flush_samples(r);
@@ -904,9 +937,12 @@ void finish(Recorder& r) {
 		end.u64(at);
 		r.out.write(reinterpret_cast<const char*>(end.b.data()), static_cast<std::streamsize>(end.b.size()));
 		r.out.close();
+		if (!r.out) throw Exception("Couldn't close the recording");
 		fmt::print("* Recording saved: {} ({} ticks)\n", r.path.string(), r.last_tick - r.first_tick);
+		return true;
 	} catch (const std::exception& e) {
 		fmt::print(stderr, "WARN [Recording] couldn't finish {}: {}\n", r.path.string(), e.what());
+		return false;
 	}
 }
 
@@ -930,10 +966,11 @@ uint64_t bytes_written() {
 	return s_rec ? s_rec->offset : 0;
 }
 
-void start(const fs::path& path) {
+void start(const fs::path& path, bool compact) {
 	stop();
 	auto r = std::make_unique<Recorder>();
 	r->path = path;
+	if (!compact) { r->view_every = 1; r->sample_every = 16; r->world_every = 3000; }
 	fs::create_directories(path.parent_path());
 	r->out.open(path, std::ios::binary | std::ios::trunc);
 	if (!r->out) {
@@ -955,6 +992,20 @@ void stop() {
 	g_capturing = false;
 }
 
+void tick_events() {
+	if (!s_rec) return;
+	if (s_rec->generation != g_engine_context.generation()) { stop(); return; }
+	const auto tick = g_engine_context.world->tick;
+	try {
+		if (s_rec->last_events_tick != tick) {
+			notice_events(*s_rec, tick); s_rec->last_events_tick = tick;
+		}
+	} catch (const std::exception& e) {
+		fmt::print(stderr, "WARN [Recording] event capture stopped: {}\n", e.what()); stop(); return;
+	}
+
+}
+
 bool begin_capture() {
 	g_capturing = false;
 	if (!s_rec) {
@@ -966,9 +1017,12 @@ bool begin_capture() {
 		return false;
 	}
 	const uint32_t tick = g_engine_context.world->tick;
-	if (s_rec->started && tick == s_rec->last_tick) {
+	if (s_rec->sampled && tick == s_rec->last_tick) {
 		return false;
 	}
+	tick_events();
+	if (!s_rec) return false;
+	if (s_rec->sampled && tick - s_rec->last_tick < s_rec->view_every) return false;
 	s_rec->now.clear();
 	s_rec->owners_now.clear();
 	g_capturing = true;
@@ -992,7 +1046,7 @@ void set_owner(const Object& o) {
 	s_rec->owners_now[owner.uid] = owner;
 }
 
-void note(const ImageGallery& gallery, int32_t frame, float x, float y, int32_t z) {
+void note(const ImageGallery& gallery, int32_t frame, float x, float y, int32_t z, int32_t layer) {
 	if (!s_rec || !g_capturing) {
 		return;
 	}
@@ -1009,6 +1063,7 @@ void note(const ImageGallery& gallery, int32_t frame, float x, float y, int32_t 
 		item.x = x;
 		item.y = y;
 		item.z = z;
+		item.layer = layer;
 		s_rec->now[Key{item.owner, item.part}] = item;
 	} catch (const std::exception& e) {
 		fmt::print(stderr, "WARN [Recording] stopped: {}\n", e.what());
@@ -1027,7 +1082,7 @@ void end_capture() {
 	try {
 		write_view_frame(r, tick);
 		std::vector<Sample> creatures;
-		if (!r.sampled || tick - r.last_sample >= SAMPLE_EVERY) {
+		if (!r.sampled || tick - r.last_sample >= r.sample_every) {
 			for (auto* obj : *g_engine_context.objects) {
 				if (auto* c = obj->as_creature()) {
 					creatures.push_back(sample_of(*c));
@@ -1037,8 +1092,7 @@ void end_capture() {
 			r.last_sample = tick;
 			r.sampled = true;
 		}
-		notice_events(r, tick);
-		if (tick - r.last_world >= WORLD_EVERY) {
+		if (tick - r.last_world >= r.world_every) {
 			flush_events(r);
 			write_world(r, tick);
 		}
@@ -1052,63 +1106,59 @@ void end_capture() {
 
 // --- reading ---
 
+std::vector<uint8_t> Player::read_bytes(uint64_t offset, size_t size) const {
+	if (offset > m_file_size || size > m_file_size - offset) throw Exception("The recording is truncated");
+	std::vector<uint8_t> bytes(size);
+	m_input.clear(); m_input.seekg(static_cast<std::streamoff>(offset));
+	if (size) m_input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size));
+	if (!m_input) throw Exception("Couldn't read the recording");
+	return bytes;
+}
+
 Player::Player(const fs::path& file)
-	: m_file(file) {
-	std::ifstream in(file, std::ios::binary);
-	if (!in) {
-		throw Exception(fmt::format("Couldn't open {}", file.string()));
-	}
-	m_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-	if (m_bytes.size() < 16 || std::memcmp(m_bytes.data(), MAGIC, 8) != 0) {
-		throw Exception(fmt::format("{} isn't a recording", file.filename().string()));
-	}
-	In header{m_bytes.data() + 8, m_bytes.data() + 16};
+	: m_file(file), m_input(file, std::ios::binary) {
+	if (!m_input) throw Exception(fmt::format("Couldn't open {}", file.string()));
+	m_file_size = fs::file_size(file);
+	if (m_file_size < 16) throw Exception("The recording header is truncated");
+	const auto header_bytes = read_bytes(0, 16);
+	if (std::memcmp(header_bytes.data(), MAGIC, 8) != 0) throw Exception(fmt::format("{} isn't a recording", file.filename().string()));
+	In header{header_bytes.data() + 8, header_bytes.data() + 16};
 	m_version = header.u32();
-	if (m_version > VERSION) {
-		throw Exception("This recording was made by a newer version of the game");
-	}
-	// the chunks: from the index if the recording was finished, otherwise one by one
+	if (m_version > VERSION) throw Exception("This recording was made by a newer version of the game");
 	std::vector<Chunk> chunks;
 	bool indexed = false;
-	if (m_bytes.size() >= 32 && std::memcmp(m_bytes.data() + m_bytes.size() - 16, END, 8) == 0) {
-		In end{m_bytes.data() + m_bytes.size() - 8, m_bytes.data() + m_bytes.size()};
-		const uint64_t at = end.u64();
-		if (at + 16 <= m_bytes.size()) {
-			In head{m_bytes.data() + at, m_bytes.data() + m_bytes.size()};
-			if (head.u32() == INDX) {
-				const auto raw = inflate(Chunk{INDX, 0, 0, at});
-				In index{raw.data(), raw.data() + raw.size()};
-				const auto n = index.var();
-				for (uint64_t i = 0; i < n; ++i) {
-					Chunk c;
-					c.type = index.u32();
-					c.tick = index.var32();
-					c.last = index.var32();
-					c.offset = index.var();
-					chunks.push_back(c);
+	if (m_file_size >= 32) {
+		const auto tail = read_bytes(m_file_size - 16, 16);
+		if (std::memcmp(tail.data(), END, 8) == 0) {
+			In end{tail.data() + 8, tail.data() + 16};
+			const uint64_t at = end.u64();
+			if (at <= m_file_size - 16) {
+				const auto h = read_bytes(at, 16); In head{h.data(), h.data()+h.size()};
+				if (head.u32() == INDX) {
+					const auto raw = inflate(Chunk{INDX,0,0,at}); In index{raw.data(),raw.data()+raw.size()};
+					const auto count=index.var();
+					if (count > raw.size()) throw Exception("Invalid recording index count");
+					for (uint64_t i=0;i<count;++i) {
+						Chunk c; c.type=index.u32(); c.tick=index.var32(); c.last=index.var32(); c.offset=index.var();
+						if(c.offset > m_file_size - 16) throw Exception("Invalid recording chunk offset");
+						chunks.push_back(c);
+					}
+					indexed=true;
 				}
-				indexed = true;
 			}
 		}
 	}
 	if (!indexed) {
-		uint64_t at = 16;
-		while (at + 16 <= m_bytes.size()) {
-			In head{m_bytes.data() + at, m_bytes.data() + m_bytes.size()};
-			const uint32_t type = head.u32(), stored = head.u32();
-			head.u32();
-			const uint32_t tick = head.u32();
-			if (at + 16 + stored > m_bytes.size() || std::memcmp(m_bytes.data() + at, END, 4) == 0) {
-				break; // cut short in the middle of a chunk
-			}
-			uint32_t last = tick;
-			if (type == VIEW || type == CREA || type == EVNT) {
-				last = UINT32_MAX; // found when it's decoded
-			}
-			chunks.push_back({type, tick, last, at});
-			at += 16 + stored;
+		uint64_t offset=16;
+		while(offset <= m_file_size - 16) {
+			const auto h=read_bytes(offset,16); if(std::memcmp(h.data(),END,8)==0)break;
+			In head{h.data(),h.data()+h.size()};const auto type=head.u32(),stored=head.u32();(void)head.u32();const auto tick=head.u32();
+			if(stored > m_file_size-offset-16)break;
+			chunks.push_back({type,tick,UINT32_MAX,offset}); offset+=16+stored;
 		}
 	}
+
+	m_chunks = chunks;
 	for (const auto& c : chunks) {
 		if (c.type == INFO) {
 			const auto raw = inflate(c);
@@ -1198,7 +1248,7 @@ Player::Player(const fs::path& file)
 			m_views.push_back(c);
 		} else if (c.type == CREA) {
 			m_samples.push_back(c);
-		} else if (c.type == SNAP) {
+		} else if (c.type == SNAP || c.type == DLTA) {
 			m_worlds.push_back(c);
 		}
 	}
@@ -1226,17 +1276,19 @@ Player::Player(const fs::path& file)
 }
 
 std::vector<uint8_t> Player::inflate(const Chunk& c) const {
-	In head{m_bytes.data() + c.offset, m_bytes.data() + m_bytes.size()};
-	head.u32();
-	const uint32_t stored = head.u32(), size = head.u32();
-	head.u32();
-	head.need(stored);
-	std::vector<uint8_t> raw(size);
-	uLongf got = size;
-	if (uncompress(raw.data(), &got, head.p, stored) != Z_OK || got != size) {
-		throw Exception("The recording is damaged (a chunk won't inflate)");
-	}
-	return raw;
+    const auto header_bytes = read_bytes(c.offset, 16);
+    In header{header_bytes.data(), header_bytes.data() + header_bytes.size()};
+    if (header.u32() != c.type) throw Exception("The recording index points to a different chunk");
+    const uint32_t stored = header.u32(), size = header.u32();
+    (void)header.u32();
+    constexpr uint32_t capacity = 512u * 1024u * 1024u;
+    if (size > capacity || stored > capacity + 1024u * 1024u) throw Exception("The recording chunk is too large");
+    const auto bytes = read_bytes(c.offset + 16, stored);
+    std::vector<uint8_t> raw(size);
+    uLongf got = size;
+    if (uncompress(raw.data(), &got, bytes.data(), stored) != Z_OK || got != size)
+        throw Exception("The recording is damaged (a chunk won't inflate)");
+    return raw;
 }
 
 const Asset* Player::background() const {
@@ -1301,6 +1353,7 @@ const Player::Frames& Player::decode_view(const Chunk& c) {
 			if (what & 16) {
 				item.z = static_cast<int32_t>(item.z + in.svar());
 			}
+			if (m_version >= 3 && (what & 64)) item.layer = static_cast<int32_t>(in.svar());
 		}
 		const auto removed = in.var();
 		for (uint64_t k = 0; k < removed; ++k) {
@@ -1472,7 +1525,134 @@ std::vector<uint8_t> Player::world_at(uint32_t tick, uint32_t* at) {
 	if (at) {
 		*at = c->tick;
 	}
-	return inflate(*c);
+	const auto selected = static_cast<size_t>(c - m_worlds.data());
+	size_t first = selected;
+	while (first > 0 && m_worlds[first].type != SNAP) --first;
+	if (m_worlds[first].type != SNAP || selected - first > 11) throw Exception("Missing recording checkpoint base");
+	auto world = inflate(m_worlds[first]);
+	for (size_t i=first+1;i<=selected;++i) {
+		const auto raw=inflate(m_worlds[i]);
+		In in{raw.data(),raw.data()+raw.size()};
+		if(in.u32()!=m_worlds[i-1].tick)throw Exception("Mismatched checkpoint base");
+		world=RecordingCompression::apply(world,std::vector<uint8_t>(in.p,in.end));
+	}
+	return world;
+}
+
+ConversionStats convert_copy(const fs::path& input, const fs::path& output, bool compact,
+    const std::function<void(uint64_t, uint64_t)>& progress) {
+    if (fs::exists(fs::symlink_status(output))) throw Exception("Output already exists; choose a new filename");
+    const auto modified = fs::last_write_time(input);
+    Player source(input);
+    ConversionStats stats;
+    stats.input_bytes = source.m_file_size;
+    stats.events = source.events().size();
+    // An exclusively created directory owns all partial output. Publish with an
+    // exclusive hard link only after successful close and independent validation.
+    fs::path staging;
+    for (unsigned attempt = 0; attempt < 100; ++attempt) {
+        auto candidate = output;
+        candidate += fmt::format(".converting-{}-{}", std::chrono::steady_clock::now().time_since_epoch().count(), attempt);
+        if (fs::create_directory(candidate)) { staging = candidate; break; }
+    }
+    if (staging.empty()) throw Exception("Couldn't create a conversion staging directory");
+    struct Cleanup {
+        fs::path directory;
+        ~Cleanup() { std::error_code ignored; fs::remove_all(directory, ignored); }
+    } cleanup{staging};
+    Recorder target;
+    target.path = staging / "recording.c1rec";
+    target.first_tick = source.first_tick();
+    target.last_tick = source.last_tick();
+    target.out.open(target.path, std::ios::binary | std::ios::trunc);
+    if (!target.out) throw Exception("Couldn't create the compact recording");
+    target.out.write(MAGIC, 8);
+    Out header; header.u32(VERSION); header.u32(0);
+    target.out.write(reinterpret_cast<const char*>(header.b.data()), 8);
+    target.offset = 16;
+    auto metadata = source.info();
+    metadata["recording profile"] = compact ? "Compact (converted)" : "Original detail (converted)";
+    if (compact) {
+        metadata["visual interval ticks"] = "4";
+        metadata["biology interval ticks"] = "64";
+        metadata["checkpoint interval ticks"] = "18000";
+    } else {
+        metadata.emplace("visual interval ticks", "1");
+        metadata.emplace("biology interval ticks", "16");
+        metadata.emplace("checkpoint interval ticks", "3000");
+    }
+    metadata["converted from"] = input.filename().string();
+    Out info; info.var(metadata.size());
+    for (const auto& [key, value] : metadata) { info.str(key); info.str(value); }
+    write_chunk(target, INFO, source.first_tick(), source.first_tick(), info.b);
+    uint32_t last_picture = 0, last_sample = 0, last_checkpoint = 0;
+    bool have_picture = false, have_sample = false, have_checkpoint = false;
+    const auto final_sample_run = source.m_samples.empty() ? UINT64_MAX : source.m_samples.back().offset;
+    const auto final_checkpoint = source.m_worlds.empty() ? UINT64_MAX : source.m_worlds.back().offset;
+    for (const auto& chunk : source.m_chunks) {
+        if (chunk.type == INFO || chunk.type == INDX) continue;
+        if (chunk.type == VIEW) {
+            const auto& frames = source.decode_view(chunk);
+            for (const auto& [tick, items] : frames) {
+                if (compact && have_picture && tick - last_picture < 4 && tick != source.last_tick()) continue;
+                target.now.clear(); target.owners_now.clear();
+                for (const auto& item : items) {
+                    target.now[{item.owner, item.part}] = item;
+                    const auto* owner = source.owner(item.owner);
+                    if (!owner) throw Exception("Missing owner in recording picture");
+                    target.owners_now[item.owner] = *owner;
+                }
+                write_view_frame(target, tick);
+                have_picture = true; last_picture = tick; ++stats.pictures;
+            }
+        } else if (chunk.type == CREA) {
+            source.decode_creatures(chunk);
+            for (const auto& [tick, samples] : source.m_sampled) {
+                const bool final = chunk.offset == final_sample_run && tick == source.m_sampled.back().first;
+                if (compact && have_sample && tick - last_sample < 64 && !final) continue;
+                write_samples(target, tick, samples);
+                have_sample = true; last_sample = tick; ++stats.samples;
+            }
+        } else if (chunk.type == SNAP || chunk.type == DLTA) {
+            if (compact && have_checkpoint && chunk.tick - last_checkpoint < 18000 && chunk.offset != final_checkpoint) continue;
+            const auto world = source.world_at(chunk.tick);
+            if (world.empty()) throw Exception("Missing recording checkpoint");
+            write_world_bytes(target, chunk.tick, world);
+            have_checkpoint = true; last_checkpoint = chunk.tick; ++stats.checkpoints;
+        } else if (chunk.type == MAP || chunk.type == ASET || chunk.type == EVNT) {
+            auto raw = source.inflate(chunk);
+            if (chunk.type == ASET && source.m_version == 1) {
+                In prefix{raw.data(), raw.data() + raw.size()};
+                (void)prefix.var(); (void)prefix.str();
+                raw.insert(raw.begin() + (prefix.p - raw.data()), 0); // v2+ embedded-image tag
+            }
+            write_chunk(target, chunk.type, chunk.tick, chunk.last, raw);
+        } else {
+            throw Exception("Unknown recording chunk; conversion stopped without changing the original");
+        }
+        if (progress) progress(chunk.offset, stats.input_bytes);
+    }
+    if (!have_picture || !finish(target)) throw Exception("Couldn't finish the converted recording");
+    {
+        Player check(target.path);
+        if (check.first_tick() != source.first_tick() || check.last_tick() != source.last_tick() || check.events().size() != stats.events)
+            throw Exception("Converted recording failed timeline/event validation");
+        for (size_t i = 0; i < stats.events; ++i) {
+            const auto& a = source.events()[i]; const auto& b = check.events()[i];
+            if (a.tick != b.tick || a.kind != b.kind || a.creature != b.creature || a.text != b.text)
+                throw Exception("Converted recording changed a life-event record");
+        }
+        if (have_checkpoint && check.world_at(last_checkpoint) != target.previous_world)
+            throw Exception("Converted recording failed checkpoint validation");
+        (void)check.items_at(check.first_tick());
+        (void)check.items_at(check.last_tick());
+    }
+    stats.output_bytes = fs::file_size(target.path);
+    if (progress) progress(stats.input_bytes, stats.input_bytes);
+    if (fs::file_size(input) != stats.input_bytes || fs::last_write_time(input) != modified)
+        throw Exception("Source recording changed during conversion; stop recording before trying again");
+    fs::create_hard_link(target.path, output); // never replaces an existing path, including a symlink
+    return stats;
 }
 
 std::string md5_hex(const uint8_t* data, size_t size) {

@@ -35,6 +35,8 @@ class DullPart {
 
 	bool has_animation() const;
 	void set_animation(uint8_t animation_frame_, std::string animation_string_);
+	// a saved animation, carrying on from where it was: nothing changes until the next update
+	void restore_animation(uint8_t animation_frame_, std::string animation_string_);
 	uint8_t animation_frame() const;
 	const std::string& animation_string() const;
 	void update_animation();

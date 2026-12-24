@@ -1,5 +1,11 @@
 #include "common/SessionProfile.h"
 #include "C1MusicManager.h"
+#include "BreedLibrary.h"
+#include "C2Creatures.h"
+#include "C2Music.h"
+#include "C2Fixes.h"
+#include "C2World.h"
+#include "GameVersion.h"
 #include "CobInjector.h"
 #include "GameUI.h"
 #include "UIStyle.h"
@@ -33,6 +39,8 @@
 #include "common/io/FileWriter.h"
 #include "common/render/RenderSystem.h"
 #include "fileformats/sfc/SFCFile.h"
+#include "fileformats/sfc/SFCFileV2.h"
+#include "common/Ascii.h"
 #include "objects/Blackboard.h"
 #include "objects/CompoundObject.h"
 #include "objects/Creature.h"
@@ -50,6 +58,8 @@
 #include <SDL3/SDL_main.h>
 #endif
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <imgui.h>
 #include <imgui_internal.h>
 #include "fileformats/sfc/MapData.h"
@@ -172,6 +182,73 @@ void fix_artwork_glitches() {
 	}
 }
 
+// A Creatures 2 world file into the (empty) engine, with its rules and its creatures'
+// companion file. `file` is the file read (World.sfc for a fresh start), `name` the world it
+// becomes: a start from the shipped world plays with the corrections, another world as it was
+// (C2-FIX-103).
+static void load_c2_contents(const fs::path& path, const std::string& file, const std::string& name) {
+	C2World::load(path);
+	set_world_file_name(name);
+	const std::string lower = to_ascii_lowercase(file);
+	const bool shipped = lower == "world.sfc" || lower == "eden.sfc";
+	C2Fixes::load_for_world(shipped || name == "World.openc1.sfc");
+	if (shipped) {
+		return; // the shipped world has no creatures of ours
+	}
+	std::ifstream full(world_folder(file) / (file + ".creatures.dat"), std::ios::binary);
+	if (full) {
+		const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(full), std::istreambuf_iterator<char>()};
+		C2Creatures::load_bytes(bytes);
+	} else {
+		std::ifstream creatures(world_folder(file) / (file + ".creatures.txt"));
+		std::stringstream text;
+		text << creatures.rdbuf();
+		C2Creatures::load_text(text.str());
+	}
+}
+
+// Replaces the running Creatures 2 world with another (File > New and Open). The file is read
+// once first, so a world that can't be read leaves the running one alone; if loading fails
+// later the previous world is loaded again from its last save.
+static void switch_c2_world(const fs::path& path, const std::string& file) {
+	fmt::print("* Switching to Creatures 2 world: {:?}\n", path.string());
+	(void)sfc::read_sfc_v2_file(path); // throws if it isn't a Creatures 2 world
+	const auto previous_name = get_world_file_name();
+	const float scale = g_engine_context.viewport->scale;
+	const bool smooth = g_engine_context.viewport->smooth_scrolling;
+	const bool editing = g_engine_context.pointer->m_editing;
+	auto fresh_engine = [&] {
+		Kits::flush_records();
+		g_engine_context.reset();
+		C2Creatures::world_changed();
+		g_engine_context.paths->set_main_directory(s_datapath);
+		g_engine_context.sounds->set_listener_world_wrap_width(CREATURES1_WORLD_WIDTH);
+		g_engine_context.images->load_default_palette();
+		g_engine_context.viewport->scale = scale;
+		g_engine_context.viewport->smooth_scrolling = smooth;
+		g_engine_context.pointer->m_editing = editing;
+	};
+	fresh_engine();
+	try {
+		load_c2_contents(path, file, save_name_for(file));
+	} catch (...) {
+		if (const auto back = find_world(previous_name); !back.empty()) {
+			fresh_engine();
+			load_c2_contents(back, previous_name, previous_name);
+			Kits::world_changed();
+		}
+		throw;
+	}
+	// a new world takes its name now, so its rules and saves are its own
+	if (GameUI::world_loaded()) {
+		C2Fixes::load_for_world(true);
+	}
+	if (const auto notice = C2Fixes::take_notice(); !notice.empty()) {
+		GameUI::show_message(notice);
+	}
+	Kits::world_changed();
+}
+
 // Loads a world, replacing whatever is running. The camera options and the editing option
 // carry over.
 static void load_world(const fs::path& sfc_path, const std::string& file_name) {
@@ -193,6 +270,7 @@ static void load_world(const fs::path& sfc_path, const std::string& file_name) {
 	}
 	had_world = true;
 	g_engine_context.paths->set_main_directory(s_datapath);
+	BreedLibrary::poll(true); // so the world's creatures find library breeds
 	g_engine_context.sounds->set_listener_world_wrap_width(CREATURES1_WORLD_WIDTH);
 	g_engine_context.images->load_default_palette();
 	g_engine_context.viewport->scale = scale;
@@ -276,7 +354,12 @@ void load_everything() {
 		folders.push_back(game / "Updated Sprites");
 		folders.push_back(game.parent_path() / "Updated Sprites");
 		folders.push_back(g_engine_context.paths->find_path(PATH_TYPE_IMAGE, ""));
-		HdArt::set_folders(folders);
+		// The art is Creatures 1's (LibreCreatures). Creatures 2 has sprites of the same names
+		// (eggs, ball, anim ...) with other pictures; where a frame happens to be half the size
+		// of the HD one it was swapped in, so a C2 egg was drawn as a C1 egg
+		if (!is_c2()) {
+			HdArt::set_folders(folders);
+		}
 		HdArt::set_loader([](const std::vector<uint8_t>& png, int32_t width, int32_t height) -> Texture {
 			auto* sdl = dynamic_cast<SDLBackend*>(get_backend());
 			SDL_Renderer* renderer = sdl ? SDL_GetRenderer(sdl->window) : nullptr;
@@ -297,6 +380,26 @@ void load_everything() {
 			SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR);
 			return Texture(texture, width, height, &SDL_DestroyTexture);
 		});
+	}
+	// Creatures 2 (C2World.h)
+	if (is_c2()) {
+		// the last saved world, or else a start from the shipped one, which is never written to
+		auto path = g_engine_context.paths->find_path(PATH_TYPE_MAIN, "World.sfc");
+		std::string file = "World.sfc", name = "World.openc1.sfc";
+		if (const auto saved = last_saved_world(); !saved.empty()) {
+			path = find_world(saved);
+			file = name = saved;
+		}
+		if (path.empty()) {
+			throw Exception("Couldn't find the Creatures 2 World.sfc");
+		}
+		load_c2_contents(path, file, name);
+		// testing: OPENC2_SAVE_TEST=<file> writes the world as it loaded
+		if (const char* test = std::getenv("OPENC2_SAVE_TEST")) {
+			const auto bytes = C2World::save_bytes();
+			std::ofstream(test, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+		}
+		return;
 	}
 	// each world's files in its own folder (moved there from the game folder, once)
 	try {
@@ -385,9 +488,134 @@ void soak_report(uint64_t ticks_run) {
 		objects, creatures, alive, g_engine_context.macros->count(), err ? 0 : log_size / 1024);
 }
 
+// Each creature's breeds, for checking a world of library breeds
+static void print_breeds() {
+	for (auto* obj : *g_engine_context.objects) {
+		if (auto* c = obj->as_creature()) {
+			fmt::print("BREEDS {} {:?} sex {} age {}: {} / {} / {} / {}\n", c->moniker, c->history_name, c->sex, c->age, BreedLibrary::name(c->breeds[0]),
+				BreedLibrary::name(c->breeds[1]), BreedLibrary::name(c->breeds[2]), BreedLibrary::name(c->breeds[3]));
+		}
+	}
+}
+
+// OPENC1_BREED_TALLY=1: what each creature is doing, sampled every 16 ticks and printed every
+// 18000, by the name it's called (a breed's creatures are named after it) and the first word
+static void breed_tally_tick() {
+	static const bool on = std::getenv("OPENC1_BREED_TALLY") != nullptr;
+	if (!on || g_engine_context.world->tick % 16 != 0) {
+		return;
+	}
+	static std::map<std::string, std::map<std::string, int>> tally;
+	for (auto* obj : *g_engine_context.objects) {
+		auto* c = obj->as_creature();
+		if (!c || c->dead) {
+			continue;
+		}
+		auto* it = g_engine_context.objects->try_get(c->attention);
+		auto& t = tally[c->history_name.substr(0, c->history_name.find(' '))];
+		t[fmt::format("d{}", c->current_decision)]++;
+		t[it ? fmt::format("it{}.{}", it->family, it->genus) : "it-"]++;
+		t["asleep"] += c->asleep != 0;
+		t["n"]++;
+		for (size_t d = 0; d < 13; ++d) {
+			t[fmt::format("drive{}", d)] += c->loci.drives[d];
+		}
+	}
+	if (g_engine_context.world->tick % 18000 == 0) {
+		for (const auto& [name, t] : tally) {
+			std::string line;
+			for (const auto& [key, count] : t) {
+				line += fmt::format(" {}={}", key, count);
+			}
+			fmt::print("TALLY {} {}:{}\n", g_engine_context.world->tick, name, line);
+		}
+	}
+}
+
+// Marked scratch copies only. OPENC1_SETUP_WORLD=<file> makes a world from the loaded one: the
+// file's first line is the world's file name and the others "<x> <y> <export>|<name>".
+// OPENC1_BREED_CHECK=1 grows every creature through its life stages and breeds each female
+// with the next male, for a world that won't be saved.
+static void breed_world_checks(const std::string& datapath) {
+	const char* setup = std::getenv("OPENC1_SETUP_WORLD");
+	const bool check = std::getenv("OPENC1_BREED_CHECK") != nullptr;
+	if (!setup && !check && !std::getenv("OPENC1_BREED_REPORT")) {
+		return;
+	}
+	if (session_profile().empty() || !fs::exists(fs::path(datapath) / ".breed-world-scratch")) {
+		throw Exception("Breed world checks require an isolated profile and .breed-world-scratch data copy");
+	}
+	if (setup) {
+		std::ifstream in(setup);
+		std::string world, line;
+		std::getline(in, world);
+		while (std::getline(in, line)) {
+			std::istringstream fields(line);
+			float x = 0, y = 0;
+			std::string rest;
+			fields >> x >> y >> std::ws;
+			std::getline(fields, rest);
+			const auto bar = rest.find('|');
+			auto* c = import_creature(rest.substr(0, bar), x, y, false);
+			c->history_name = rest.substr(bar + 1);
+		}
+		save_world(world);
+		fmt::print("SETUP saved {}\n", world);
+	}
+	print_breeds();
+	if (check) {
+		std::vector<Creature*> creatures;
+		for (auto* obj : *g_engine_context.objects) {
+			if (auto* c = obj->as_creature()) {
+				creatures.push_back(c);
+			}
+		}
+		for (size_t i = 0; i < creatures.size(); ++i) {
+			auto* mum = creatures[i];
+			auto* dad = creatures[(i + 3) % creatures.size()];
+			if (mum->sex != 2 || dad->sex != 1) {
+				dad = creatures[(i + 1) % creatures.size()];
+			}
+			if (mum->sex != 2 || dad->sex != 1) {
+				continue;
+			}
+			for (int n = 0; n < 4; ++n) {
+				const auto child = make_child_genome(mum->moniker, dad->moniker);
+				const auto handle = create_creature(child, 0);
+				auto* c = g_engine_context.objects->try_get(handle)->as_creature();
+				fmt::print("CHILD of {} and {}: {} {} {} {}\n", mum->moniker, dad->moniker, BreedLibrary::name(c->breeds[0]),
+					BreedLibrary::name(c->breeds[1]), BreedLibrary::name(c->breeds[2]), BreedLibrary::name(c->breeds[3]));
+			}
+		}
+		for (auto* c : creatures) {
+			const auto before = c->breeds;
+			for (c->age = 1; c->age < 7; ++c->age) {
+				express_genes(*c, *c->genome, c->age);
+				build_body(*c, creature_breeds(*c, *c->genome));
+				if (c->breeds != before) {
+					throw Exception(fmt::format("{} changed breed at life stage {}", c->moniker, c->age));
+				}
+			}
+			std::string parts;
+			for (const auto& part : c->sprite_parts) {
+				parts += (parts.empty() ? "" : " ") + fmt::format("{}", part);
+			}
+			fmt::print("GROWN {} through life stage 6: {}\n", c->moniker, parts);
+		}
+	}
+}
+
+void snapshot_positions();
+extern float s_tick_fraction;
+
 void update_everything() {
 	// these should update as often as possible, regardless of ticks
-	g_engine_context.music->update();
+	BreedLibrary::poll(); // breeds added or changed while playing
+	if (is_c2()) {
+		C2Music::update();
+	} else {
+		g_engine_context.music->update();
+	}
 	g_engine_context.sounds->update();
 
 	// some things can update only every "tick" - usually described as
@@ -403,11 +631,13 @@ void update_everything() {
 
 	if (GameUI::paused()) {
 		accumulator = steady_clock::duration{0};
+		s_tick_fraction = 1;
 		// F033: the world doesn't advance (this also blocks Max-speed and soak scheduling).
 		// But the player can still work while paused: the hand follows the mouse, and scripts
 		// the hand started (injected COBs, kit ADD items, which put the new object in the hand)
 		// run, so objects can be placed before resuming.
 		g_engine_context.macros->tick_owned_by(g_engine_context.pointer->m_pointer_tool);
+		Recording::tick_events();
 		g_engine_context.objects->destroy_pending();
 		g_engine_context.pointer->update();
 		return;
@@ -417,7 +647,8 @@ void update_everything() {
 	// busy world at 4x, a slow machine), it runs as fast as it can instead of falling ever
 	// further behind and freezing the window. Time it couldn't catch up on is dropped.
 	const auto TICK_BUDGET = milliseconds(soak_hours() > 0 ? 250 : 40);
-	auto tick_length = duration_cast<steady_clock::duration>(milliseconds(90 / std::max(1, GameUI::game_speed())));
+	// a tick is 90 ms in Creatures 1 and 100 ms in Creatures 2 (C2-TICK-001)
+	auto tick_length = duration_cast<steady_clock::duration>(milliseconds((is_c2() ? 100 : 90) / std::max(1, GameUI::game_speed())));
 	if (accumulator > seconds(1)) {
 		accumulator = seconds(1); // after a long stall (e.g. the window was dragged)
 	}
@@ -434,6 +665,7 @@ void update_everything() {
 		}
 
 		accumulator -= tick_length;
+		snapshot_positions();
 
 		// the system tick, saved in the world file; queued messages and script stimuli are
 		// delivered every 4 ticks (spec Q13)
@@ -442,6 +674,7 @@ void update_everything() {
 		g_engine_context.objects->tick();
 		disease_world_tick();
 		world_systems_tick();
+		breed_tally_tick();
 		EggFiles::tick();
 		g_engine_context.macros->tick();
 		if (g_engine_context.world->tick % 4 == 0) {
@@ -475,9 +708,59 @@ void update_everything() {
 		ticks++;
 	}
 
+	// how far into the next tick the clock is, for drawing between ticks (smooth motion)
+	s_tick_fraction = soak_hours() > 0 ? 1.f : std::clamp(duration<float>(accumulator).count() / duration<float>(tick_length).count(), 0.f, 1.f);
+
 	// these should update as often as possible, regardless of ticks
 	// update pointer after viewport
 	g_engine_context.pointer->update();
+}
+
+// Smooth motion: each object's place at the start of the last tick, and how far the clock is into
+// the next tick (0 to 1). Drawing puts an object between the two places, so movement is smooth at
+// any frame rate while the simulation keeps its 90 ms ticks.
+std::unordered_map<uint32_t, std::pair<float, float>> s_tick_start;
+float s_tick_fraction = 1;
+
+void snapshot_positions() {
+	s_tick_start.clear();
+	for (const auto* object : *g_engine_context.objects) {
+		const auto b = object->get_bbox();
+		s_tick_start[object->uid.to_integral()] = {b.x, b.y};
+	}
+}
+
+// how far back towards its place at the start of the tick an object is drawn
+std::pair<float, float> motion_offset(const Object& object) {
+	if (!g_engine_context.viewport->smooth_motion || s_tick_fraction >= 1) {
+		return {0, 0};
+	}
+	// the hand and what it carries follow the mouse every frame
+	const auto pointer = g_engine_context.pointer->m_pointer_tool;
+	if (object.uid == pointer || object.carrier == pointer) {
+		return {0, 0};
+	}
+	// Creatures move exactly as in the original, a step a tick, and so does what a creature
+	// carries; a creature riding a vehicle goes along with the vehicle's smooth movement
+	const Object* carrier = g_engine_context.objects->try_get(object.carrier);
+	if (object.as_creature() || (carrier && carrier->as_creature())) {
+		if (carrier && carrier->as_vehicle() && object.movement_status == MOVEMENT_INVEHICLE) {
+			return motion_offset(*carrier);
+		}
+		return {0, 0};
+	}
+	auto it = s_tick_start.find(object.uid.to_integral());
+	if (it == s_tick_start.end()) {
+		return {0, 0};
+	}
+	const auto b = object.get_bbox();
+	const float dx = b.x - it->second.first, dy = b.y - it->second.second;
+	// a jump (a teleport, a script's move, the world's wrap) is drawn where it lands
+	if (std::abs(dx) > 160 || std::abs(dy) > 160 || (dx == 0 && dy == 0)) {
+		return {0, 0};
+	}
+	const float back = 1 - s_tick_fraction;
+	return {-dx * back, -dy * back};
 }
 
 void draw_everything() {
@@ -493,7 +776,11 @@ void draw_everything() {
 			if (capture) {
 				Recording::set_owner(*object);
 			}
+			const size_t first = s_rendersystem.count();
 			object->render(s_rendersystem);
+			if (const auto [ox, oy] = motion_offset(*object); ox != 0 || oy != 0) {
+				s_rendersystem.offset_since(first, ox, oy);
+			}
 		}
 		if (capture) {
 			Recording::end_capture();
@@ -644,11 +931,26 @@ static fs::path remembered_folder_file() {
 	return path;
 }
 
-// Without a folder on the command line: the folder chosen last time, the one the program is
-// in, the current one, or else the player picks it (and it's remembered).
-static std::string find_game_folder(const char* argv0) {
+// kept as the remembered folder by forget_game_folder: ask at the next start
+static const char* const ASK_NEXT_TIME = "(ask)";
+
+// File > Choose Another Game: the next start asks for the game folder (Creatures 1 or 2)
+void forget_game_folder() {
+	std::ofstream(remembered_folder_file()) << ASK_NEXT_TIME;
+}
+
+// either game's folder: the Creatures 1 checks above, or a Creatures 2 installation
+static bool is_either_game_folder(const fs::path& folder) {
+	return is_game_folder(folder) || C2World::is_game_folder(folder);
+}
+
+// Without a folder on the command line: the folder chosen last time (either game), the one the
+// program is in, the current one, Creatures 1 where it's usually installed, or else the player
+// picks it (and it's remembered). `choose` (--choose-game) skips straight to asking.
+static std::string find_game_folder(const char* argv0, bool choose) {
 	std::error_code err;
 #if defined(__APPLE__) && TARGET_OS_IPHONE
+	(void)choose;
 	// iPad and iPhone: the player copies their own Creatures 1 folder (from the GOG game) into
 	// the app's Documents, through Finder or the Files app. The game's files can't be shipped.
 	(void)argv0;
@@ -678,16 +980,17 @@ static std::string find_game_folder(const char* argv0) {
 		std::ifstream in(remembered_folder_file());
 		std::string saved;
 		std::getline(in, saved);
-		if (is_game_folder(saved)) {
+		choose = choose || saved == ASK_NEXT_TIME;
+		if (!choose && is_either_game_folder(saved)) {
 			return saved;
 		}
 	}
 	for (fs::path candidate : {fs::absolute(fs::path(argv0), err).parent_path(), fs::current_path(err)}) {
-		if (is_game_folder(candidate)) {
+		if (!choose && is_either_game_folder(candidate)) {
 			return candidate.string();
 		}
 	}
-	if (auto found = find_installed_game(); !found.empty()) {
+	if (auto found = choose ? std::string() : find_installed_game(); !found.empty()) {
 		fmt::print("* Found Creatures 1 at {:?}\n", found);
 		std::ofstream(remembered_folder_file()) << found;
 		return found;
@@ -701,7 +1004,7 @@ static std::string find_game_folder(const char* argv0) {
 	};
 	while (!done) {
 		const SDL_MessageBoxData box{SDL_MESSAGEBOX_INFORMATION, nullptr, "Creatures",
-			"Where is Creatures 1 installed? Choose the folder that has Creatures.exe in it (for example the GOG game's folder). This program uses your own copy of the game: it doesn't come with the game's files.", 2, buttons, nullptr};
+			"Which game would you like to play? Choose your Creatures 1 folder (the one with Creatures.exe in it) or your Creatures 2 folder (with Creatures2.exe), for example the GOG game's folder. This program uses your own copy of the game: it doesn't come with the game's files.", 2, buttons, nullptr};
 		int pressed = 0;
 		if (!SDL_ShowMessageBox(&box, &pressed) || pressed != 1) {
 			return "";
@@ -725,11 +1028,11 @@ static std::string find_game_folder(const char* argv0) {
 		if (picked.empty()) {
 			return "";
 		}
-		if (is_game_folder(picked)) {
+		if (is_either_game_folder(picked)) {
 			chosen = picked;
 			done = true;
 		} else {
-			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Creatures", "That folder doesn't look like a Creatures 1 installation (it needs Creatures.exe, Eden.sfc and the Images and Genetics folders). Please choose the Creatures 1 folder.", nullptr);
+			SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Creatures", "That folder doesn't look like a Creatures installation. A Creatures 1 folder has Creatures.exe, Eden.sfc and the Images and Genetics folders; a Creatures 2 folder has Creatures2.exe, World.sfc and the Images and Genetics folders.", nullptr);
 		}
 	}
 	std::ofstream(remembered_folder_file()) << chosen;
@@ -743,14 +1046,16 @@ int main(int argc, char** argv) {
 	try {
 	bool no_save = false;
 	bool inject_all = false;
+	bool choose_game = false;
 	std::string datapath;
 	auto opts = OptionsParser{}
 					.opt("--no-save", &no_save)
+					.opt("--choose-game", &choose_game) // ask for the game folder again (to switch games)
 					.opt("--inject-all", &inject_all) // debugging: inject every COB and RCB at startup
 					.opt("datapath", &datapath)
 					.parse(argc, argv);
 #ifdef _WIN32
-	if (datapath.empty()) {
+	if (datapath.empty() && !choose_game) {
 		datapath = registry_get_string_value(REGISTRY_HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\Gameware Development\\Creatures 1\\1.0", "Main Directory");
 		if (datapath.empty()) {
 			fmt::print(stderr, "Couldn't find Creatures 1 registry key\n");
@@ -758,7 +1063,7 @@ int main(int argc, char** argv) {
 	}
 #endif
 	if (datapath.empty()) {
-		datapath = find_game_folder(argc > 0 ? argv[0] : "");
+		datapath = find_game_folder(argc > 0 ? argv[0] : "", choose_game);
 	}
 	if (datapath.empty()) {
 		return 0; // the player cancelled
@@ -770,14 +1075,18 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 
+	if (C2World::is_game_folder(datapath)) {
+		g_game_version = GameVersion::C2;
+	}
 	if (no_save) {
 		set_autosave_enabled(false);
 	}
-	fmt::print("* Creatures 1 Data: {:?}\n", datapath);
+	fmt::print("* Creatures {} Data: {:?}\n", is_c2() ? 2 : 1, datapath);
 	s_datapath = datapath;
 	g_engine_context.paths->set_main_directory(datapath);
 	GameUI::load_options();
 	load_everything();
+	breed_world_checks(datapath);
 	// debugging: OPENCREATURES1_TEST_VIEW=x,y,scale starts the camera there (for screenshots)
 	if (const char* view = std::getenv("OPENCREATURES1_TEST_VIEW")) {
 		float x = 0, y = 0, scale = 1;
@@ -789,6 +1098,13 @@ int main(int argc, char** argv) {
 	UIStyle::init();
 	UIStyle::set_scale(GameUI::options().ui_scale);
 	GameUI::show_startup_tip();
+	C2Creatures::set_announcer(GameUI::show_message);
+	if (is_c2()) {
+		if (const auto notice = C2Fixes::take_notice(); !notice.empty()) {
+			GameUI::show_message(notice);
+		}
+	}
+	if (std::getenv("OPENC1_TEST_FAMILY")) Family::open_tree();
 	// debugging: OPENCREATURES1_KITS opens kits at startup, e.g. "Owner,Health" or "all"
 	if (const char* kits = std::getenv("OPENCREATURES1_KITS")) {
 		Kits::open_for_testing(kits);
@@ -1015,6 +1331,18 @@ int main(int argc, char** argv) {
 			}
 		}
 
+		// testing: OPENC2_TEST_LOAD_WORLD="<file>[:<new name>]" asks for that world after 3 s, as
+		// File > New (World.sfc with a new name) or Open does
+		if (const char* test_world = std::getenv("OPENC2_TEST_LOAD_WORLD")) {
+			static const auto asked_at = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+			static bool asked = false;
+			if (!asked && std::chrono::steady_clock::now() > asked_at) {
+				asked = true;
+				const std::string spec = test_world;
+				const auto colon = spec.find(':');
+				GameUI::request_world_load(spec.substr(0, colon), colon == std::string::npos ? std::string() : spec.substr(colon + 1));
+			}
+		}
 		// a world the player asked for, loaded before anything else this frame
 		if (auto file = GameUI::take_world_to_load(); !file.empty()) {
 			auto path = find_world(file);
@@ -1023,7 +1351,11 @@ int main(int argc, char** argv) {
 					throw Exception(fmt::format("couldn't find {}", file));
 				}
 				RecordingUI::close();
-				load_world(path, file);
+				if (is_c2()) {
+					switch_c2_world(path, file);
+				} else {
+					load_world(path, file);
+				}
 			} catch (std::exception& e) {
 				fmt::print(stderr, "* Couldn't load {:?}: {}\n", file, e.what());
 				GameUI::world_load_failed();

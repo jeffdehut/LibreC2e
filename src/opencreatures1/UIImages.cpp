@@ -98,7 +98,15 @@ std::unique_ptr<Bitmap> make_bitmap(const Image& image) {
 			if (image.format == if_index8 && image.palette) {
 				c = image.palette[image.data[i]];
 			} else if (image.format == if_rgb565 || image.format == if_rgb555) {
-				continue; // not used by the kits' pictures
+				// a sprite frame (.s16): see-through where the pixel is 0
+				const uint16_t v = static_cast<uint16_t>(image.data[i * 2] | (image.data[i * 2 + 1] << 8));
+				if (v != 0) {
+					if (image.format == if_rgb565) {
+						c = Color{static_cast<uint8_t>((v >> 11) << 3), static_cast<uint8_t>(((v >> 5) & 63) << 2), static_cast<uint8_t>((v & 31) << 3), 255};
+					} else {
+						c = Color{static_cast<uint8_t>(((v >> 10) & 31) << 3), static_cast<uint8_t>(((v >> 5) & 31) << 3), static_cast<uint8_t>((v & 31) << 3), 255};
+					}
+				}
 			} else if (image.format == if_bgr24) {
 				c = Color{image.data[i * 3 + 2], image.data[i * 3 + 1], image.data[i * 3], 255};
 			} else if (image.format == if_rgb24) {
@@ -178,11 +186,89 @@ const Bitmap* bitmap(const std::string& path) {
 	return raw;
 }
 
+// One frame of a sprite file (.s16) as a picture for an interface window, kit windows included
+const Bitmap* bitmap_frame(const std::string& path, int32_t frame, bool corner_key) {
+	const std::string key = cache_key(fmt::format("frame:{}:{}:{}", path, frame, corner_key));
+	auto it = s_bitmaps.find(key);
+	if (it != s_bitmaps.end()) {
+		return it->second.get();
+	}
+	std::unique_ptr<Bitmap> result;
+	try {
+		auto file = g_engine_context.paths->find_path(PATH_TYPE_MAIN, path);
+		if (!file.empty()) {
+			auto images = ImageUtils::ReadImage(file);
+			if (frame >= 0 && static_cast<size_t>(frame) < images.size()) {
+				Image image = images[static_cast<size_t>(frame)];
+				if (corner_key && (image.format == if_rgb565 || image.format == if_rgb555) && image.width > 0 && image.height > 0) {
+					// the top-left pixel's colour is see-through; true black stays black
+					const size_t count = static_cast<size_t>(image.width) * static_cast<size_t>(image.height);
+					shared_array<uint8_t> copy(count * 2);
+					const uint16_t key_colour = static_cast<uint16_t>(image.data[0] | (image.data[1] << 8));
+					for (size_t i = 0; i < count; ++i) {
+						uint16_t v = static_cast<uint16_t>(image.data[i * 2] | (image.data[i * 2 + 1] << 8));
+						v = v == key_colour ? 0 : v == 0 ? 0x0821 : v;
+						copy[i * 2] = static_cast<uint8_t>(v & 0xff);
+						copy[i * 2 + 1] = static_cast<uint8_t>(v >> 8);
+					}
+					image.data = copy;
+				}
+				result = make_bitmap(image);
+			}
+		}
+	} catch (std::exception&) {
+		result.reset();
+	}
+	auto* raw = result.get();
+	s_bitmaps[key] = std::move(result);
+	return raw;
+}
+
+bool frame_solid_at(const std::string& path, int32_t frame, bool corner_key, int32_t x, int32_t y) {
+	struct Mask {
+		int32_t width = 0, height = 0;
+		std::vector<bool> solid;
+	};
+	static std::map<std::string, Mask> masks;
+	const std::string key = fmt::format("{}:{}:{}", path, frame, corner_key);
+	auto it = masks.find(key);
+	if (it == masks.end()) {
+		Mask mask;
+		try {
+			auto file = g_engine_context.paths->find_path(PATH_TYPE_MAIN, path);
+			if (!file.empty()) {
+				auto images = ImageUtils::ReadImage(file);
+				if (frame >= 0 && static_cast<size_t>(frame) < images.size()) {
+					const Image& image = images[static_cast<size_t>(frame)];
+					if ((image.format == if_rgb565 || image.format == if_rgb555) && image.width > 0 && image.height > 0) {
+						mask.width = image.width;
+						mask.height = image.height;
+						const size_t count = static_cast<size_t>(image.width) * static_cast<size_t>(image.height);
+						const uint16_t see_through = corner_key ? static_cast<uint16_t>(image.data[0] | (image.data[1] << 8)) : 0;
+						mask.solid.resize(count);
+						for (size_t i = 0; i < count; ++i) {
+							mask.solid[i] = static_cast<uint16_t>(image.data[i * 2] | (image.data[i * 2 + 1] << 8)) != see_through;
+						}
+					}
+				}
+			}
+		} catch (std::exception&) {
+		}
+		it = masks.emplace(key, std::move(mask)).first;
+	}
+	const auto& m = it->second;
+	if (x < 0 || y < 0 || x >= m.width || y >= m.height) {
+		return false;
+	}
+	return m.solid[static_cast<size_t>(y) * static_cast<size_t>(m.width) + static_cast<size_t>(x)];
+}
+
 // A bitmap resource from a Windows program in the game's folder, for example the toolbar's
 // picture strip (resource 128 in Creatures.exe, batch 6 Q10). Reads the program's resource
 // table directly: type 2 (bitmaps), the id, the first language.
-const Bitmap* exe_bitmap(const std::string& program, int resource_id) {
-	const std::string key = cache_key(fmt::format("exe:{}:{}", program, resource_id));
+const Bitmap* exe_bitmap(const std::string& program, int resource_id, bool corner_key) {
+	const std::string key = cache_key(fmt::format("exe:{}:{}:{}", program, resource_id, corner_key));
+	const std::string& key_name = key;
 	auto it = s_bitmaps.find(key);
 	if (it != s_bitmaps.end()) {
 		return it->second.get();
@@ -240,8 +326,34 @@ const Bitmap* exe_bitmap(const std::string& program, int resource_id) {
 		const size_t palette_at = dib + u32(dib);
 		const size_t pixels_at = palette_at + 4 * colours;
 		const size_t stride = ((static_cast<size_t>(width) * bits + 31) / 32) * 4;
-		if (width <= 0 || height <= 0 || (bits != 4 && bits != 8) || pixels_at + stride * static_cast<size_t>(height) > d.size()) {
+		if (width <= 0 || height <= 0 || (bits != 4 && bits != 8 && bits != 24) || pixels_at + stride * static_cast<size_t>(height) > d.size()) {
 			throw std::runtime_error("unsupported bitmap");
+		}
+		if (bits == 24) {
+			// a true-colour strip (the Science Kit's organ icons): the top-left colour is
+			// see-through, kept as 5-6-5 with 0 for see-through
+			Image image;
+			image.width = width;
+			image.height = height;
+			image.format = if_rgb565;
+			image.data = shared_array<uint8_t>(static_cast<size_t>(width * height * 2));
+			const size_t top = pixels_at + stride * static_cast<size_t>(height - 1);
+			const uint32_t key = d[top] | d[top + 1] << 8 | d[top + 2] << 16;
+			for (int32_t y = 0; y < height; ++y) {
+				const size_t row = pixels_at + stride * static_cast<size_t>(height - 1 - y);
+				for (int32_t x = 0; x < width; ++x) {
+					const size_t p = row + 3 * static_cast<size_t>(x);
+					const uint32_t bgr = d[p] | d[p + 1] << 8 | d[p + 2] << 16;
+					uint16_t v = static_cast<uint16_t>(((d[p + 2] >> 3) << 11) | ((d[p + 1] >> 2) << 5) | (d[p] >> 3));
+					v = bgr == key ? 0 : v == 0 ? 0x0821 : v;
+					image.data[static_cast<size_t>(y * width + x) * 2] = static_cast<uint8_t>(v & 0xff);
+					image.data[static_cast<size_t>(y * width + x) * 2 + 1] = static_cast<uint8_t>(v >> 8);
+				}
+			}
+			result = make_bitmap(image);
+			auto* raw = result.get();
+			s_bitmaps[key_name] = std::move(result);
+			return raw;
 		}
 		Image image;
 		image.width = width;
@@ -259,12 +371,68 @@ const Bitmap* exe_bitmap(const std::string& program, int resource_id) {
 				image.data[static_cast<size_t>(y * width + x)] = v;
 			}
 		}
+		if (corner_key) {
+			// make the top-left colour entry 0, and that entry see-through
+			const uint8_t k = image.data[0];
+			if (k != 0) {
+				std::swap(image.palette[0], image.palette[k]);
+				for (size_t i = 0; i < static_cast<size_t>(width * height); ++i) {
+					image.data[i] = image.data[i] == k ? 0 : image.data[i] == 0 ? k : image.data[i];
+				}
+			}
+			image.palette[0].a = 0;
+		}
 		result = make_bitmap(image);
 	} catch (std::exception& e) {
 		fmt::print("WARN [UIImages] couldn't read bitmap {} from {}: {}\n", resource_id, program, e.what());
 	}
 	auto* raw = result.get();
 	s_bitmaps[key] = std::move(result);
+	return raw;
+}
+
+const Bitmap* rgb_image(const std::string& image_key, int32_t width, int32_t height, const std::vector<uint8_t>& rgb) {
+	const std::string key = cache_key("rgb:" + image_key);
+	auto it = s_bitmaps.find(key);
+	if (it != s_bitmaps.end()) {
+		return it->second.get();
+	}
+	if (width <= 0 || height <= 0 || rgb.size() < static_cast<size_t>(width * height * 3)) {
+		return nullptr;
+	}
+	Image image;
+	image.width = width;
+	image.height = height;
+	image.format = if_rgb24;
+	image.data = shared_array<uint8_t>(static_cast<size_t>(width * height * 3));
+	std::copy_n(rgb.begin(), width * height * 3, image.data.data());
+	auto bmp = make_bitmap(image);
+	auto* raw = bmp.get();
+	s_bitmaps[key] = std::move(bmp);
+	return raw;
+}
+
+const Bitmap* rgb565_image(const std::string& image_key, int32_t width, int32_t height, const std::vector<uint16_t>& pixels) {
+	const std::string key = cache_key("565:" + image_key);
+	auto it = s_bitmaps.find(key);
+	if (it != s_bitmaps.end()) {
+		return it->second.get();
+	}
+	if (width <= 0 || height <= 0 || pixels.size() < static_cast<size_t>(width * height)) {
+		return nullptr;
+	}
+	Image image;
+	image.width = width;
+	image.height = height;
+	image.format = if_rgb565;
+	image.data = shared_array<uint8_t>(static_cast<size_t>(width * height * 2));
+	for (size_t i = 0; i < static_cast<size_t>(width * height); ++i) {
+		image.data[i * 2] = static_cast<uint8_t>(pixels[i] & 0xff);
+		image.data[i * 2 + 1] = static_cast<uint8_t>(pixels[i] >> 8);
+	}
+	auto bmp = make_bitmap(image);
+	auto* raw = bmp.get();
+	s_bitmaps[key] = std::move(bmp);
 	return raw;
 }
 
@@ -308,6 +476,15 @@ void draw_bitmap(ImDrawList* draw, const Bitmap* bmp, ImVec2 pos, float scale, R
 	draw->AddImage(bmp->texture, pos, ImVec2(pos.x + static_cast<float>(part.width) * scale, pos.y + static_cast<float>(part.height) * scale),
 		ImVec2(static_cast<float>(part.x) / w, static_cast<float>(part.y) / h),
 		ImVec2(static_cast<float>(part.x + part.width) / w, static_cast<float>(part.y + part.height) / h));
+}
+
+bool draw_sprite_frame(ImDrawList* draw, const ImageGallery& gallery, int32_t frame, ImVec2 pos, float scale, ImU32 tint) {
+	if (!gallery.texture || !gallery.has_frame(frame) || scale <= 0) return false;
+	const auto& src = gallery.texture_locations[static_cast<size_t>(frame)];
+	const float w = static_cast<float>(gallery.texture.width), h = static_cast<float>(gallery.texture.height);
+	draw->AddImage(texture_id(gallery.texture), pos, ImVec2(pos.x + src.width * scale, pos.y + src.height * scale),
+		ImVec2(src.x / w, src.y / h), ImVec2((src.x + src.width) / w, (src.y + src.height) / h), tint);
+	return true;
 }
 
 bool draw_creature_face(ImDrawList* draw, const Creature& c, ImVec2 min, ImVec2 max, ImU32 tint) {
@@ -429,6 +606,7 @@ namespace {
 bool s_photo_wanted = false;
 Rect2i s_photo_rect;
 PhotoCallback s_photo_callback = nullptr;
+PhotoRgbCallback s_photo_rgb_callback = nullptr;
 uint64_t s_photo_generation = 0;
 } // namespace
 
@@ -439,11 +617,22 @@ void request_photo(Rect2i world_rect, PhotoCallback callback) {
 	s_photo_wanted = true;
 	s_photo_rect = world_rect;
 	s_photo_callback = callback;
+	s_photo_rgb_callback = nullptr;
+}
+
+void request_photo_rgb(Rect2i world_rect, PhotoRgbCallback callback) {
+	if (world_rect.width <= 0 || world_rect.height <= 0 || world_rect.width > 4096 || world_rect.height > 4096)
+		throw Exception("Invalid photograph rectangle");
+	s_photo_generation = g_engine_context.generation();
+	s_photo_wanted = true;
+	s_photo_rect = world_rect;
+	s_photo_callback = nullptr;
+	s_photo_rgb_callback = callback;
 }
 
 void take_requested_photo(RenderSystem& system) {
-    if (s_photo_generation != g_engine_context.generation()) { s_photo_wanted = false; s_photo_callback = nullptr; }
-	if (!s_photo_wanted || !s_photo_callback) {
+    if (s_photo_generation != g_engine_context.generation()) { s_photo_wanted = false; s_photo_callback = nullptr; s_photo_rgb_callback = nullptr; }
+	if (!s_photo_wanted || (!s_photo_callback && !s_photo_rgb_callback)) {
 		return;
 	}
 	s_photo_wanted = false;
@@ -471,6 +660,21 @@ void take_requested_photo(RenderSystem& system) {
 	SDL_Surface* rgba = SDL_ConvertSurface(surface, SDL_PIXELFORMAT_RGBA32);
 	SDL_DestroySurface(surface);
 	if (!rgba) {
+		return;
+	}
+	if (s_photo_rgb_callback) {
+		std::vector<uint8_t> rgb(static_cast<size_t>(rgba->w * rgba->h * 3));
+		for (int y = 0; y < rgba->h; ++y) {
+			const auto* row = static_cast<const uint8_t*>(rgba->pixels) + y * rgba->pitch;
+			for (int x = 0; x < rgba->w; ++x) {
+				std::copy_n(row + x * 4, 3, rgb.begin() + (y * rgba->w + x) * 3);
+			}
+		}
+		const int32_t w = rgba->w, h = rgba->h;
+		SDL_DestroySurface(rgba);
+		auto callback = s_photo_rgb_callback;
+		s_photo_rgb_callback = nullptr;
+		callback(w, h, rgb);
 		return;
 	}
 	const auto& palette = g_engine_context.images->default_palette();

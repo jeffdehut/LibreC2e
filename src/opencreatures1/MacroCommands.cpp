@@ -319,7 +319,7 @@ static bool enumerable(Object* obj, int32_t family, int32_t genus, int32_t speci
 	if (!obj->as_creature() && !obj->get_part(0)) {
 		return true;
 	}
-	return obj->get_bbox().y <= numeric_cast<float>(CREATURES1_WORLD_HEIGHT);
+	return obj->get_bbox().y <= numeric_cast<float>(world_height());
 }
 
 void Command_ENUM(MacroContext& ctx, Macro& m) {
@@ -1272,7 +1272,7 @@ void Command_NEWcolon(MacroContext& ctx, Macro& m) {
 		obj->family = obj->genus = obj->species = 0;
 		obj->movement_status = MOVEMENT_AUTONOMOUS;
 		obj->attr = 0;
-		obj->limit = Rect2i{0, 0, CREATURES1_WORLD_WIDTH, CREATURES1_WORLD_HEIGHT};
+		obj->limit = Rect2i{0, 0, CREATURES1_WORLD_WIDTH, world_height()};
 		obj->actv = ACTV_INACTIVE;
 		obj->tick_value = 0;
 		obj->timer_countdown = 0;
@@ -1307,7 +1307,7 @@ void Command_NEWcolon(MacroContext& ctx, Macro& m) {
 		obj->family = obj->genus = obj->species = 0;
 		obj->movement_status = MOVEMENT_AUTONOMOUS;
 		obj->attr = 0;
-		obj->limit = Rect2i{0, 0, CREATURES1_WORLD_WIDTH, CREATURES1_WORLD_HEIGHT};
+		obj->limit = Rect2i{0, 0, CREATURES1_WORLD_WIDTH, world_height()};
 		obj->actv = ACTV_INACTIVE;
 		obj->tick_value = 0;
 		obj->timer_countdown = 0;

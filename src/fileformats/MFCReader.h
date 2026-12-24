@@ -25,6 +25,8 @@ class MFCReader {
 	void ascii_mfcstring(std::string&);
 	void ascii_nullterminated(std::string&, size_t);
 	void win1252_mfcstring(std::string&);
+	// bytes kept as they are, for files that must be written back unchanged (Creatures 2)
+	void raw_mfcstring(std::string&);
 
 	void size_u8(ResizableContainerView out);
 	void size_u16(ResizableContainerView out);
@@ -87,11 +89,13 @@ class MFCReader {
 	};
 
 	std::shared_ptr<MFCObject> read_object();
+	std::shared_ptr<MFCObject> read_new_object(uint32_t classid);
+	std::shared_ptr<MFCObject> read_existing_object(uint32_t pid);
 	std::string read_ascii(size_t n);
 
 	Reader& m_in;
 
 	std::map<std::pair<std::string, int>, ClassInfo> m_classregistry;
-	std::map<uint16_t, ClassInfo> m_classids;
+	std::map<uint32_t, ClassInfo> m_classids;
 	std::vector<std::shared_ptr<MFCObject>> m_objects;
 };

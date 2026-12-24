@@ -3,6 +3,9 @@
 // `Clean Specs/BATCH1-ANSWERS.md`; the question numbers (Q1, Q2, ...) refer to that file.
 
 #include "Creature.h"
+#include "C2Creatures.h"
+#include "C2Scripts.h"
+#include "GameVersion.h"
 
 #include "CompoundObject.h"
 #include "ImageManager.h"
@@ -70,7 +73,7 @@ Rect2i room_rect_at(float x, float y) {
 	if (const Room* room = g_engine_context.map->find_room_containing(x, y)) {
 		return Rect2i{room->left, room->top, room->width(), room->height()};
 	}
-	return Rect2i{0, 0, CREATURES1_WORLD_WIDTH, CREATURES1_WORLD_HEIGHT};
+	return Rect2i{0, 0, CREATURES1_WORLD_WIDTH, world_height()};
 }
 
 // The point a creature aims at on an object (Q10).
@@ -100,7 +103,7 @@ bool target_point_of(const Object* obj, int32_t aim, float* x, float* y) {
 			pose.body_data = &creature->body->body_data;
 			pose.body_frame = creature->body->pose();
 			for (Limb* l = creature->head.get(); l; l = l->next_limb.get()) {
-				pose.chains[CHAIN_HEAD].push_back({&l->limb_data, l->pose()});
+				pose.chains[CHAIN_HEAD].push_back({&l->limb_data, is_c2() ? l->pose() % 10 : l->pose()});
 			}
 			auto tip = skeleton_chain_tip(pose, CHAIN_HEAD);
 			*x = creature->body->x() + numeric_cast<float>(tip.x);
@@ -153,7 +156,7 @@ void Creature::update_limits() {
 	} else if (by && by->as_creature()) {
 		limit = by->limit;
 	} else if (movement_status == MOVEMENT_MOUSEDRIVEN || !(attr & ATTR_WALLBOUND)) {
-		limit = Rect2i{0, 0, CREATURES1_WORLD_WIDTH, CREATURES1_WORLD_HEIGHT};
+		limit = Rect2i{0, 0, CREATURES1_WORLD_WIDTH, world_height()};
 	} else {
 		// the room whose x range contains its left edge and whose floor is closest to its bottom
 		auto bbox = get_bbox();
@@ -186,6 +189,14 @@ void Creature::land() {
 	movement_status = MOVEMENT_AUTONOMOUS;
 	carrier = {};
 	update_limits();
+	if (is_c2()) {
+		// Creatures 2 lets it go where it is, and it falls to the first solid floor below
+		// (C2-TERR-057), the profile line where a room has one (C2-WORLD-008). The rooms' boxes
+		// below are Creatures 1's: their bottom edge is under a profile's ground.
+		reposition();
+		pushed_by_limit = false;
+		return;
+	}
 	// Not in the original: the room it lands in is the one it was let go in (where its feet
 	// are, else the first floor below them), so a Norn put down over a gap between rooms or
 	// high in a room never ends up standing in the air.
@@ -258,7 +269,7 @@ void Creature::update_zzz() {
 		obj->species = 13;
 		obj->movement_status = MOVEMENT_AUTONOMOUS;
 		obj->attr = ATTR_INVISIBLE;
-		obj->limit = Rect2i{0, 0, CREATURES1_WORLD_WIDTH, CREATURES1_WORLD_HEIGHT};
+		obj->limit = Rect2i{0, 0, CREATURES1_WORLD_WIDTH, world_height()};
 		obj->actv = ACTV_INACTIVE;
 		obj->tick_value = obj->timer_countdown = 0;
 		obj->obv0 = obj->obv1 = obj->obv2 = 0;
@@ -286,19 +297,22 @@ Rect2i Creature::sight_limits() const {
 }
 
 bool Creature::can_see(const Object& obj) const {
+	if (is_c2()) {
+		return C2Creatures::can_see(*this, obj); // blackboards and sign stimuli too (C2-LANG-041)
+	}
 	// Q2: not itself, not invisible, in the direction it faces, overlapping its limits and
 	// within 500 px of its ground point (from the object's centre)
 	if (&obj == this || obj.unplaced || (obj.attr & ATTR_INVISIBLE) || obj.as_pointer_tool()
-        || ground_x() < 0 || ground_x() > CREATURES1_WORLD_WIDTH || ground_y() < 0 || ground_y() > CREATURES1_WORLD_HEIGHT
+        || ground_x() < 0 || ground_x() > CREATURES1_WORLD_WIDTH || ground_y() < 0 || ground_y() > world_height()
         || (!obj.as_creature() && !obj.get_part(0))) {
 		return false;
 	}
 	if (auto* by = g_engine_context.objects->try_get(carrier); by && by->family == 3 && by->genus == 2) {
 		return false;
 	}
-    if (const auto* c = obj.as_creature(); c && (c->ground_x() < 0 || c->ground_x() > CREATURES1_WORLD_WIDTH || c->ground_y() < 0 || c->ground_y() > CREATURES1_WORLD_HEIGHT)) return false;
+    if (const auto* c = obj.as_creature(); c && (c->ground_x() < 0 || c->ground_x() > CREATURES1_WORLD_WIDTH || c->ground_y() < 0 || c->ground_y() > world_height())) return false;
 	auto bbox = obj.get_bbox();
-    if (bbox.y >= CREATURES1_WORLD_HEIGHT || bbox.bottom() <= 0) return false;
+    if (bbox.y >= world_height() || bbox.bottom() <= 0) return false;
 	if (direction == 3 && bbox.x > ground_x()) {
 		return false;
 	}
@@ -312,12 +326,15 @@ bool Creature::can_see(const Object& obj) const {
 }
 
 bool Creature::can_hear(const Object& source) const {
+	if (is_c2()) {
+		return C2Creatures::can_hear(*this, source);
+	}
 	// Q2: from the source's left and top edges; facing doesn't matter
-    if (source.unplaced || ground_x() < 0 || ground_x() > CREATURES1_WORLD_WIDTH || ground_y() < 0 || ground_y() > CREATURES1_WORLD_HEIGHT
+    if (source.unplaced || ground_x() < 0 || ground_x() > CREATURES1_WORLD_WIDTH || ground_y() < 0 || ground_y() > world_height()
         || (!source.as_creature() && !source.get_part(0))) return false;
-    if (const auto* c = source.as_creature(); c && (c->ground_x() < 0 || c->ground_x() > CREATURES1_WORLD_WIDTH || c->ground_y() < 0 || c->ground_y() > CREATURES1_WORLD_HEIGHT)) return false;
+    if (const auto* c = source.as_creature(); c && (c->ground_x() < 0 || c->ground_x() > CREATURES1_WORLD_WIDTH || c->ground_y() < 0 || c->ground_y() > world_height())) return false;
 	auto bbox = source.get_bbox();
-    if (bbox.y >= CREATURES1_WORLD_HEIGHT || bbox.bottom() <= 0) return false;
+    if (bbox.y >= world_height() || bbox.bottom() <= 0) return false;
 	return std::abs(bbox.x - ground_x()) < HEARING_RANGE && bbox.y > ground_y() - 200 && bbox.y < ground_y() + 32;
 }
 
@@ -332,6 +349,10 @@ void Creature::queue_stimulus(const sfc::StimulusV1& stimulus, ObjectHandle from
 }
 
 void Creature::receive_numbered_stimulus(int32_t number, ObjectHandle from, int32_t engine_value) {
+	if (is_c2()) {
+		C2Creatures::numbered_stimulus(*this, number, g_engine_context.objects->try_get(from));
+		return;
+	}
 	if (number < 0 || numeric_cast<size_t>(number) >= stimuli.size()) {
 		throw Exception(fmt::format("Creature {} has no stimulus {}", moniker, number));
 	}
@@ -394,7 +415,7 @@ void Creature::receive_stimulus(const sfc::StimulusV1& original, ObjectHandle fr
 		// object was is kept (LibreCreatures' fix 9). The stimulus still has its effects.
 		float x = 0, y = 0;
 		const bool placed = target_point_of(source, 0, &x, &y);
-		if (placed && y >= CREATURES1_WORLD_HEIGHT) {
+		if (placed && y >= world_height()) {
 			if (e.object == from) {
 				e.object = {};
 			}
@@ -492,7 +513,7 @@ void Creature::sight_scan() {
 		// where it is now is remembered whether or not it can be seen; one parked below the
 		// world by `kill` keeps where it last really was (LibreCreatures, fix 9)
 		float x, y;
-		if (target_point_of(obj, 0, &x, &y) && y < CREATURES1_WORLD_HEIGHT) {
+		if (target_point_of(obj, 0, &x, &y) && y < world_height()) {
 			if (visible && e.has_position && std::abs(x - e.last_x) > 32) {
 				const bool nearer = std::abs(x - ground_x()) < std::abs(e.last_x - ground_x());
 				engine_stimulus(nearer ? STIMULUS_NEARER : STIMULUS_FARTHER, obj, numeric_cast<int32_t>(std::abs(x - e.last_x)));
@@ -656,7 +677,7 @@ void Creature::age_update() {
 	}
 	if (genome) {
 		express_genes(*this, *genome, age);
-		breeds = appearance_breeds(*genome, sex);
+		breeds = creature_breeds(*this, *genome);
 	}
 	// rebuild the body for the new stage
 	try {
@@ -1335,6 +1356,10 @@ void Creature::brain_step() {
 }
 
 void Creature::creature_tick() {
+	if (is_c2()) {
+		C2Creatures::tick(*this);
+		return;
+	}
 	const uint32_t tick = g_engine_context.world->tick;
 	// a body doesn't age (as LibreCreatures has it), so the Funeral Kit has its age at death
 	if (!dead) {
@@ -1403,6 +1428,8 @@ void Creature::creature_tick() {
 	}
 }
 
+constexpr uint32_t HAND_CLICK_COOLDOWN = 10;
+
 void Creature::handle_left_click(float relx, float rely) {
 	// Q26: the head tickles (activate 1), the body slaps (deactivate), the limbs do nothing
 	auto bbox = get_bbox();
@@ -1412,6 +1439,21 @@ void Creature::handle_left_click(float relx, float rely) {
 		return part && x >= part->x() && x < part->x() + numeric_cast<float>(part->width()) && y >= part->y() && y < part->y() + numeric_cast<float>(part->height());
 	};
 	auto pointer = g_engine_context.pointer->m_pointer_tool;
+	if (is_c2()) {
+		// a click soon after the last is used up doing nothing (C2-UI-052, C2-IMP-016)
+		const uint32_t now = g_engine_context.world->tick;
+		if (now - last_hand_click < HAND_CLICK_COOLDOWN) {
+			return;
+		}
+		last_hand_click = now;
+		if (g_engine_context.pointer->m_push_hand) {
+			const int32_t message = C2Creatures::push_message(0, numeric_cast<int32_t>(bbox.width), numeric_cast<int32_t>(relx));
+			if (message >= 0) {
+				C2Scripts::send(pointer, this->uid, message);
+			}
+			return;
+		}
+	}
 	if (inside(head.get())) {
 		// the hand tickles: the creatures' "4 0 0 50" script animates it (batch 4, Q6)
 		g_engine_context.messages->hand_message(pointer, this->uid, MESSAGE_ACTIVATE1);

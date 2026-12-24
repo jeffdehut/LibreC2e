@@ -1,5 +1,9 @@
 #include "Recording.h"
 #include "Object.h"
+
+#include "C2Scripts.h"
+#include "C2World.h"
+#include "fileformats/sfc/SFCFileV2.h"
 #include "HdArt.h"
 
 #include "Blackboard.h"
@@ -14,6 +18,7 @@
 #include "MacroManager.h"
 #include "MessageManager.h"
 #include "ObjectManager.h"
+#include "PointerManager.h"
 #include "PointerTool.h"
 #include "SFCSerialization.h"
 #include "Scenery.h"
@@ -390,6 +395,9 @@ void Object::handle_mesg_pickup(Message msg) {
 
 	carrier = msg.from;
 	movement_status = by_pointer ? MOVEMENT_MOUSEDRIVEN : MOVEMENT_CARRIED;
+	if (is_c2()) {
+		C2Scripts::forget_room_limits(*this);
+	}
 	if (by_pointer) {
 		held_by_hand(*from);
 		if (auto* creature = as_creature(); creature && creature->genus == 1) {
@@ -434,6 +442,51 @@ void Object::handle_mesg_drop(Message msg) {
 		// the hand is visible to creatures again once it lets go (batch 4, Q7)
 		from->attr = static_cast<uint8_t>(from->attr & ~ATTR_INVISIBLE);
 	}
+	if (is_c2()) {
+		// The hand's throw (C2-UI-112, C2-TERR-065): what the hand lets go of gets the mouse's
+		// movement as its speed, at most 50 each way
+		int32_t throw_x = 0, throw_y = 0;
+		const bool thrown = from && from->as_pointer_tool();
+		if (thrown) {
+			g_engine_context.pointer->throw_speed(throw_x, throw_y);
+		}
+		// Creatures 2 has gravity: what's let go of falls from where it is (C2-TERR-010)
+		if (auto* creature = as_creature()) {
+			creature->z_order = creature->saved_z_order;
+			creature->reposition();
+			if (thrown) {
+				// a creature always, before its drop event, which reads it (C2-UI-112)
+				auto& rc = C2World::record(*this);
+				rc.velocity_x = throw_x;
+				rc.velocity_y = throw_y;
+			}
+		} else {
+			if (auto* simple = as_simple_object()) {
+				simple->part.set_z_order(simple->z_order);
+			}
+			// a greedy cabin (attr 8) under it takes it, as the incubator takes an egg
+			// (C2-CMD-026, C2-EGG-020); anything else falls
+			const auto here = get_bbox();
+			land_object(from);
+			if (movement_status != MOVEMENT_INVEHICLE) {
+				movement_status = MOVEMENT_AUTONOMOUS;
+				set_position(here.x, here.y);
+				C2Scripts::let_fall(*this);
+			}
+		}
+		if (!(attr & ATTR_FLOATABLE) || as_creature()) {
+			g_engine_context.macros->start_script_now(from, this, SCRIPT_DROP);
+		}
+		// an ordinary object only with gravity (attr 128) and not floating (32), after its drop
+		// event, overwriting any speed that set (C2-UI-112)
+		if (thrown && !as_creature() && (attr & 128) && !(attr & ATTR_FLOATABLE) && movement_status == MOVEMENT_AUTONOMOUS && (throw_x != 0 || throw_y != 0)) {
+			auto& rc = C2World::record(*this);
+			rc.velocity_x = throw_x;
+			rc.velocity_y = throw_y;
+			C2Scripts::wake_object(*this);
+		}
+		return;
+	}
 	if (!as_creature()) {
 		// back on its own plane (batch 3, Q21)
 		if (auto* simple = as_simple_object()) {
@@ -461,7 +514,7 @@ void Object::handle_mesg_drop(Message msg) {
 		auto here = get_bbox();
 		for (auto* obj : *g_engine_context.objects) {
 			auto there = obj->get_bbox();
-			if (obj != this && (obj->attr & ATTR_CONTAINER) && obj->as_vehicle() && there.x < here.right() && here.x < there.right() && there.y < here.bottom() && here.y < there.bottom()) {
+			if (!is_c2() && obj != this && (obj->attr & ATTR_CONTAINER) && obj->as_vehicle() && there.x < here.right() && here.x < there.right() && there.y < here.bottom() && here.y < there.bottom()) {
 				obj->vehicle_grab_passengers();
 				break;
 			}
@@ -619,7 +672,7 @@ void Object::update_free_limits() {
 	// other is limited to the whole world (batch 3, Q15 and Q22). Rooms are the ones whose
 	// x range contains its left edge, as for creatures (batch 2, Q10).
 	if (!(attr & ATTR_WALLBOUND)) {
-		limit = Rect2i{0, 0, CREATURES1_WORLD_WIDTH, CREATURES1_WORLD_HEIGHT};
+		limit = Rect2i{0, 0, CREATURES1_WORLD_WIDTH, world_height()};
 		return;
 	}
 	auto bbox = get_bbox();
@@ -667,18 +720,21 @@ void Object::vehicle_grab_passengers() {
 		}
 		auto there = obj->get_bbox();
 		if (there.x < here.right() && here.x < there.right() && there.y < here.bottom() && here.y < there.bottom()) {
-			obj->carrier = this->uid;
-			obj->movement_status = MOVEMENT_INVEHICLE;
-			// inside, its limits are the cabin and it stands on the cabin floor (batch 2, Q12)
-			auto* creature = obj->as_creature();
-			creature->update_limits();
-			creature->footx = std::clamp(creature->footx, creature->limit.x, creature->limit.right());
-			creature->footy = creature->limit.bottom();
-			creature->reposition();
-			creature->settle_on_limits();
-			creature->pushed_by_limit = false;
+			vehicle_load_creature(*obj->as_creature());
 		}
 	}
+}
+
+void Object::vehicle_load_creature(Creature& creature) {
+	creature.carrier = this->uid;
+	creature.movement_status = MOVEMENT_INVEHICLE;
+	// inside, its limits are the cabin and it stands on the cabin floor (batch 2, Q12)
+	creature.update_limits();
+	creature.footx = std::clamp(creature.footx, creature.limit.x, creature.limit.right());
+	creature.footy = creature.limit.bottom();
+	creature.reposition();
+	creature.settle_on_limits();
+	creature.pushed_by_limit = false;
 }
 
 void Object::vehicle_drop_passengers() {
@@ -686,10 +742,35 @@ void Object::vehicle_drop_passengers() {
 	// out
 	for (auto* obj : *g_engine_context.objects) {
 		if (obj->carrier == this->uid && obj->movement_status == MOVEMENT_INVEHICLE && obj->as_creature()) {
+			if (is_c2()) {
+				// a passenger is let out only where the room under its feet has a drop status other
+				// than 0; otherwise it stays carried until a later unload (C2-ROOM-003, C2-TERR-057).
+				// No shipped lift stops over such a room.
+				const auto* creature = obj->as_creature();
+				const auto* under = C2World::room_at(static_cast<float>(creature->footx), static_cast<float>(creature->footy) - 1);
+				if (under && under->drop_status == 0) {
+					continue;
+				}
+			}
 			obj->carrier = {};
 			obj->movement_status = MOVEMENT_AUTONOMOUS;
 			if (auto* creature = obj->as_creature()) {
-				creature->land();
+				// Lift arrival can stop a few pixels past its floor. A passenger's
+				// foot must use that stop, rather than falling through to the cave.
+				const auto box = get_bbox();
+				const auto* vehicle = as_lift();
+				if (vehicle && vehicle->xvel == 0 && vehicle->yvel == 0 && !g_engine_context.map->get_rooms().empty()) {
+					const float x = box.x + vehicle->cabin.x + vehicle->cabin.width / 2.f;
+					float floor = box.y + vehicle->cabin.bottom();
+					if (auto* lift = as_lift(); lift && lift->next_or_current_floor >= 0 &&
+						static_cast<size_t>(lift->next_or_current_floor) < lift->floors.size()) floor = static_cast<float>(lift->floors[static_cast<size_t>(lift->next_or_current_floor)]);
+					creature->limit = g_engine_context.map->limits_for(x, floor, creature->limit);
+					creature->footx = std::clamp(creature->footx, creature->limit.x, std::max(creature->limit.x, creature->limit.right() - 1));
+					creature->footy = creature->limit.bottom();
+					creature->reposition();
+					creature->settle_on_limits();
+					creature->pushed_by_limit = false;
+				} else creature->land();
 			}
 		}
 	}
@@ -769,6 +850,11 @@ void Object::tick() {
 	// the timer (batch 6): while its period is above 0 the countdown goes down by 1, and at 0
 	// or less the timer event fires and the countdown starts again from the period. With no
 	// timer script it keeps running, as in LibreCreatures, for one installed later.
+	// Creatures 2: the move by the object's speeds comes before its timer, whose script's first
+	// turn runs at once, so a speed the script writes is used only at the next update (C2-TERR-064)
+	if (is_c2()) {
+		C2Scripts::object_update_move(*this);
+	}
 	if (tick_value > 0) {
 		if (--timer_countdown < 1) {
 			timer_countdown = tick_value;
@@ -804,7 +890,7 @@ void Object::tick() {
 			// the same band of the speed's whole pixels as the floor, or past it (its fix 41). It
 			// stops where it is, and only the call it was answering is cleared.
 			const int32_t band = std::max(1, static_cast<int32_t>(std::abs(as_vehicle()->yvel)));
-			const int32_t cabin_y = static_cast<int32_t>(std::trunc(get_bbox().y)) + as_vehicle()->cabin.bottom();
+			const int32_t cabin_y = static_cast<int32_t>(std::trunc(lift->align_cabin ? get_bbox().y + static_cast<float>(as_vehicle()->cabin.bottom()) : get_bbox().bottom()));
 			const int32_t floor_y = lift->floors[lift->next_or_current_floor];
 			const bool past = (as_vehicle()->yvel > 0 && cabin_y >= floor_y) || (as_vehicle()->yvel < 0 && cabin_y <= floor_y);
 			if (cabin_y / band == floor_y / band || past) {
@@ -939,11 +1025,11 @@ static std::vector<Creature*> stimulus_receivers(Object* source, Object::Stimulu
 	}
     if (source->unplaced) return result;
 	auto here = source->get_bbox();
-    if (here.y >= CREATURES1_WORLD_HEIGHT || here.bottom() <= 0) return result;
+    if (here.y >= world_height() || here.bottom() <= 0) return result;
 	for (auto* obj : *g_engine_context.objects) {
 		auto* creature = obj->as_creature();
 		if (!creature || obj == source || creature->ground_x() < 0 || creature->ground_x() > CREATURES1_WORLD_WIDTH
-            || creature->ground_y() < 0 || creature->ground_y() > CREATURES1_WORLD_HEIGHT) {
+            || creature->ground_y() < 0 || creature->ground_y() > world_height()) {
 			continue;
 		}
 		bool reaches = false;
@@ -986,7 +1072,15 @@ void Object::creature_stim_disappoint(Object* refused_by) {
 	}
 }
 
+// The hand and what it holds go over everything, speech bubbles included: a world's own planes
+// can reach above ours (Creatures 2's scripts make objects on any plane)
+int32_t hand_layer(const Object& o) {
+	const auto pointer = g_engine_context.pointer->m_pointer_tool;
+	return o.uid == pointer || (o.carrier == pointer && pointer) ? LAYER_HAND : LAYER_OBJECTS;
+}
+
 void Object::render(RenderSystem& rendersystem) const {
+	const int32_t layer = hand_layer(*this);
 	int32_t partnum = 0;
 	while (const auto* part = this->get_part(partnum++)) {
 		if (!part->gallery().has_frame(part->frame())) {
@@ -995,7 +1089,9 @@ void Object::render(RenderSystem& rendersystem) const {
 		if (Recording::g_capturing) {
 			Recording::note(part->gallery(), part->frame(), part->x(), part->y(), part->z_order());
 		}
-		rendersystem.add(HdArt::render_item(part->gallery(), part->frame(), part->x(), part->y(), part->z_order()));
+		auto item = HdArt::render_item(part->gallery(), part->frame(), part->x(), part->y(), part->z_order());
+		item.layer = layer;
+		rendersystem.add(item);
 	}
 }
 

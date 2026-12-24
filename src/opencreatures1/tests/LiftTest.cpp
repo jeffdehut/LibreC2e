@@ -308,3 +308,53 @@ TEST_F(LiftRide, PassengersAreDrawnBetweenTheCarAndItsFrontAndGetTheirPlaneBack)
     passenger->keep_passenger_plane();
     EXPECT_EQ(passenger->z_order, 2000u);
 }
+
+TEST_F(LiftRide, ArrivalAtRoomBoundaryDoesNotDropPassengerIntoCave) {
+    // The cabin straddles a room edge; the body protrudes into the shaft.
+    g_engine_context.map = MapManager{};
+    g_engine_context.map->add_room(Room{145, 250, 1000, 400, 0});
+    g_engine_context.map->add_room(Room{0, 400, 1000, 550, 0});
+    lift->next_or_current_floor = 1;
+    lift->add_position(0, 150);
+    passenger->carrier = lift->uid;
+    passenger->movement_status = MOVEMENT_INVEHICLE;
+    passenger->footx = 130;
+    passenger->footy = 400;
+    passenger->reposition();
+    lift->vehicle_drop_passengers();
+    EXPECT_FALSE(passenger->carrier);
+    EXPECT_EQ(passenger->footy, 400);
+    EXPECT_GE(passenger->footx, 145);
+    EXPECT_EQ(passenger->limit.bottom(), 400);
+    passenger->settle_on_limits();
+    EXPECT_EQ(passenger->footy, 400);
+}
+
+#include "fileformats/sfc/SFCFile.h"
+#include "fileformats/sfc/Lift.h"
+#include "fileformats/sfc/Entity.h"
+#include "fileformats/sfc/MapData.h"
+#include <filesystem>
+TEST_F(LiftRide, ShippedDeathcapLiftsReleaseOntoGroundInsteadOfCave) {
+    const auto* data=std::getenv("OPENC1_GAME_DATA");if(!data)GTEST_SKIP()<<"Requires scratch Eden.sfc";
+    const auto world=sfc::read_sfc_v1_file((std::filesystem::path(data)/"Eden.sfc").string());
+    g_engine_context.map=MapManager{};
+    for(const auto& r:world.map->rooms)g_engine_context.map->add_room(Room{r.rect.left,r.rect.top,r.rect.right,r.rect.bottom,r.type});
+    int checked=0;
+    for(const auto& o:world.objects){
+        const auto* original=dynamic_cast<const sfc::LiftV1*>(o.get());if(!original || original->parts.empty())continue;
+        const auto x=original->parts[0].entity->x;if(x!=4835 && x!=5181)continue;
+        lift->cabin={original->cabin.left,original->cabin.top,original->cabin.right-original->cabin.left,original->cabin.bottom-original->cabin.top};
+        lift->floors.clear();for(int i=0;i<original->num_floors;++i)lift->floors.push_back(original->floors[static_cast<size_t>(i)]);
+        const auto stop=std::min_element(lift->floors.begin(),lift->floors.end(),[](int a,int b){return std::abs(a-927)<std::abs(b-927);});
+        lift->next_or_current_floor=static_cast<int32_t>(stop-lift->floors.begin());
+        lift->set_position(static_cast<float>(x),static_cast<float>(*stop-lift->cabin.bottom()));
+        // A tall/offset passenger's ground point may be below the destination floor.
+        passenger->carrier=lift->uid;passenger->movement_status=MOVEMENT_INVEHICLE;
+        passenger->move_ground_to(static_cast<float>(x+40),930);
+        lift->vehicle_drop_passengers();
+        EXPECT_EQ(passenger->footy,927);EXPECT_EQ(passenger->limit.bottom(),927);
+        passenger->check_standing_on_a_floor();EXPECT_EQ(passenger->footy,927);++checked;
+    }
+    EXPECT_EQ(checked,2);
+}

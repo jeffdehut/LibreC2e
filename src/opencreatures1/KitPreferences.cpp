@@ -31,3 +31,28 @@ void KitPreferences::set(const std::string& key, int value) {
 	write_persistent_file(path, out.str());
     values = std::move(updated);
 }
+
+std::vector<std::pair<std::string, int>> KitPreferences::with_prefix(const std::string& prefix) const {
+	std::vector<std::pair<std::string, int>> found;
+	for (auto it = values.lower_bound(prefix); it != values.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it) {
+		found.emplace_back(it->first, it->second);
+	}
+	return found;
+}
+
+void KitPreferences::erase_prefix(const std::string& prefix) {
+	bool changed = false;
+	for (auto it = values.lower_bound(prefix); it != values.end() && it->first.compare(0, prefix.size(), prefix) == 0;) {
+		it = values.erase(it);
+		changed = true;
+	}
+	if (changed) {
+		save();
+	}
+}
+
+void KitPreferences::save() {
+	std::ostringstream out;
+	for (const auto& entry : values) out << entry.first << ' ' << entry.second << '\n';
+	write_persistent_file(path, out.str());
+}

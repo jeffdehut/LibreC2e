@@ -4,6 +4,7 @@
 #include "common/shared_array.h"
 #include "opencreatures1/ImageGallery.h"
 
+#include <functional>
 #include <array>
 #include <map>
 #include <stdint.h>
@@ -33,6 +34,15 @@ class ImageManager {
 	// creatures' sprite files.
 	void add_joined_spr_image(std::string name, const std::vector<std::string>& sources, const std::string& file_name = "", const std::array<uint8_t, 256>* palette_remap = nullptr);
 	ImageGallery get_charset_dta(uint32_t bgcolor, uint32_t textcolor, uint32_t aliascolor);
+	// A Creatures 2 creature's pictures: the parts' .s16 files in order, every pixel changed by
+	// `change` (the pixel, and whether it's 5-6-5), under the given name. Returns where each
+	// part starts, and the total at the end.
+	// Lets go of what's kept under a name, once nothing shows it
+	void forget(const std::string& name);
+	std::vector<int32_t> add_joined_s16(const std::string& name, const std::vector<std::string>& sources, const std::function<uint16_t(uint16_t, bool)>& change);
+	// Creatures 2 has no palette: the colours are 0xRRGGBB, and 0 for the background is
+	// see-through
+	ImageGallery get_charset_rgb(uint32_t background, uint32_t text, uint32_t alias);
 	// The pictures (and their offsets in the file) for a gallery from sprite files, exactly as
 	// get_image() and add_joined_spr_image() make them. Throws if a file is missing.
 	MultiImage load_images(const GalleryOrigin& origin, std::vector<int32_t>& offsets);

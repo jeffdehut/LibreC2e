@@ -1,8 +1,11 @@
 // Creature language: hearing sentences, learning words and speaking in speech bubbles.
 // Behaviour follows Clean Specs/BATCH2-ANSWERS.md, questions 22 and 23.
 
+#include "C2Language.h"
 #include "Bubble.h"
 #include "Creature.h"
+#include "C2Creatures.h"
+#include "GameVersion.h"
 
 #include "CreatureBrain.h"
 #include "EngineContext.h"
@@ -115,6 +118,10 @@ void Creature::teach_word(size_t entry, const std::string& word, const Object* f
 }
 
 void Creature::hear_word(size_t entry, const std::string& word, const Object* from) {
+	if (is_c2()) {
+		C2Creatures::lesson(*this, entry, word, const_cast<Object*>(from));
+		return;
+	}
 	if (asleep || dead || entry >= vocabulary.size() || word.empty()) {
 		return;
 	}
@@ -161,6 +168,10 @@ size_t Creature::learn_action_words() {
 }
 
 void Creature::hear_sentence(const std::string& sentence, Object* speaker) {
+	if (is_c2()) {
+		C2Creatures::hear_sentence(*this, sentence, speaker);
+		return;
+	}
 	// As LibreCreatures hears it (checked against the original). Creatures don't hear each
 	// other's sentences: they learn each other's words (say_what_doing), and aren't told what
 	// to do by them.
@@ -318,7 +329,7 @@ void Creature::load_voice() {
 	// A .vce file is 32 syllables (a 4-character sound name and a 32-bit length in ticks)
 	// followed by a table of three 32-bit masks for each of a-z and space. Norns use
 	// male.vce or female.vce; any other creature uses grendel.vce.
-	const char* file = genus != 1 ? "grendel.vce" : sex == 2 ? "female.vce" : "male.vce";
+	const char* file = is_c2() && genus == 3 ? "ettin.vce" : genus != 1 ? "grendel.vce" : sex == 2 ? "female.vce" : "male.vce";
 	auto path = g_engine_context.paths->find_path(PATH_TYPE_MAIN, file);
 	if (path.empty()) {
 		fmt::print("WARN [Voice] Couldn't find {}\n", file);
@@ -337,6 +348,22 @@ void Creature::load_voice() {
 }
 
 int32_t Creature::voice(const std::string& text) {
+	if (is_c2()) {
+		// the same file, read as Creatures 2's chapter on it says (C2-LANG-035)
+		C2Language::Voice voice;
+		for (size_t i = 0; i < voices.size(); ++i) {
+			voice.syllables[i] = {std::string(voices[i].name.begin(), voices[i].name.end()), voices[i].delay_ticks};
+		}
+		for (size_t i = 0; i < 81; ++i) {
+			voice.tables[i / 27][i % 27] = voices_lookup[i / 3][i % 3];
+		}
+		uint32_t length = 0;
+		speaking.clear();
+		for (const auto& sound : C2Language::voiced(voice, text, length)) {
+			speaking.push_back({sound.name, g_engine_context.world->tick + sound.at});
+		}
+		return static_cast<int32_t>(length);
+	}
 	// Only the letters a-z and single spaces are kept. Each letter, with the letters before
 	// and after it, picks a syllable; they play one after another. How a syllable is picked
 	// isn't in the specs: here it's the first sounding syllable allowed by all three masks
@@ -433,10 +460,12 @@ Bubble* make_speech_bubble(Object& speaker, const std::string& text, int32_t tic
 	const bool to_the_right = in_view < static_cast<float>(camera.width) / 2;
 	const int32_t frame = (to_the_right ? BUBBLE_FRAME_TAIL_LEFT : BUBBLE_FRAME_TAIL_RIGHT) + (thought ? 2 : 0);
 	const auto& gallery = g_engine_context.images->get_image("syst", frame, 1, ImageManager::IMAGE_SPR);
-	const float x = to_the_right ? at.right() : at.x - 160;
+	// Creatures 2's are as wide as their text needs (C2-REND-062)
+	const size_t c2_columns = text.size() <= 16 ? 16 : text.size() <= 26 ? 26 : 36;
+	const float x = to_the_right ? at.right() : at.x - (is_c2() ? static_cast<float>(c2_columns * 6 + 14) : 160);
 	bubble->part = DullPart(gallery, 0, x, at.y - 25, BUBBLE_PLANE);
 	bubble->creator = speaker.uid;
-	bubble->text = text.substr(0, BUBBLE_MAX_TEXT);
+	bubble->text = text.substr(0, is_c2() ? 36 : BUBBLE_MAX_TEXT);
 	bubble->life = static_cast<uint8_t>(std::clamp(ticks, 0, 255));
 	bubble->offset_x = x - at.x;
 	bubble->offset_y = -25;

@@ -1,5 +1,7 @@
 #include <cstdlib>
 #include "MacroManager.h"
+#include "C2Scripts.h"
+#include "GameVersion.h"
 
 #include <cmath>
 
@@ -112,6 +114,19 @@ bool MacroManager::queue_script(Object* from, Object* to, ScriptNumber eventno, 
 }
 
 bool MacroManager::queue_script(Object* from, Object* to, uint8_t family, uint8_t genus, uint8_t species, ScriptNumber eventno, bool override_existing) {
+	if (is_c2()) {
+		// Creatures 2's own scripts (C2Scripts.h); its hand events number pickup 54 and drop 53
+		// (C2-CAOS-054), the other way round from Creatures 1's.
+		// Open question C2-BUG-195: the shipped hand ends 53 ([776]) on the grabbing frame and 54
+		// ([777720]) on the pointer, so with the documented mapping the hand shows the grab after
+		// letting go and the pointer while holding. Seen in play (the hand "keeps holding"), so
+		// the pickup runs 53 and the drop 54 here, as the animations were evidently meant.
+		int32_t event = eventno == SCRIPT_POINTER_PICKUP ? 53 : eventno == SCRIPT_POINTER_DROP ? 54 : eventno;
+		// the hand's events 0 to 3 on a creature start beside its running script: they neither
+		// replace it nor wait for its lock (C2-CAOS-062)
+		const bool beside = !override_existing && to && to->as_creature() && event >= 0 && event <= 3;
+		return C2Scripts::raise(from, to, event, family, genus, species, 0, 0, beside);
+	}
 	// occasionally, we want an object to run a script from _another_ classifier — e.g. objects can override pointer animations
 
 	if (!to) {
@@ -146,7 +161,9 @@ bool MacroManager::queue_script(Object* from, Object* to, uint8_t family, uint8_
 			// skip, otherwise this raises warnings when the pointer does something (and we'll handle the return result anyways)
 			return false;
 		}
-		fmt::print("WARN [MacroManager] tried to run nonexistent script {} {}\n", format_as(to), eventno);
+		if (!is_c2()) { // Creatures 2 worlds have no scripts loaded yet (C2World.h)
+			fmt::print("WARN [MacroManager] tried to run nonexistent script {} {}\n", format_as(to), eventno);
+		}
 		return false;
 	}
 
@@ -277,6 +294,10 @@ void MacroManager::delete_macros_owned_by(ObjectHandle ownr) {
 }
 
 void MacroManager::tick() {
+	if (is_c2()) {
+		C2Scripts::tick();
+		return;
+	}
 	// do something
 
 	// iterate in reverse, macros might be added/destroyed during iteration

@@ -91,6 +91,7 @@ struct Creature : Object {
 	// ANIM for creatures: two-digit pose numbers, ending in R to repeat
 	void set_pose_animation(const std::string& animation);
 	bool has_pose_animation() const { return !pose_animation.empty(); }
+	void set_pose_animation_clear() { pose_animation.clear(); }
 	void walk();
 	// recalculates every part's position and z-order from the frames and foot position
 	void reposition();
@@ -186,6 +187,7 @@ struct Creature : Object {
 	void update_limits();
 	// the base draw plane, which the creature returns to after being carried (batch 2, Q9)
 	uint32_t saved_z_order = 0;
+	uint32_t last_hand_click = 0;
 	void land();
 	void die();
 	// MVTO on a creature moves its ground point
@@ -310,8 +312,8 @@ struct Creature : Object {
 	uint8_t asleep;
 
 	// sorta implemented
-	std::array<std::string, 100> poses;
-	std::array<std::string, 8> gait_animations;
+	std::array<std::string, 256> poses;
+	std::array<std::string, 16> gait_animations;
 
 	// not implemented
 	std::array<sfc::VocabWordV1, 80> vocabulary;

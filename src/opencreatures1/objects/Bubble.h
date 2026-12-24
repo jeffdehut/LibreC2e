@@ -21,6 +21,7 @@ struct Bubble : SimpleObject {
 	float offset_y = 0;
 
 	void serialize(SFCContext&, sfc::BubbleV1*);
+	void render_c2(RenderSystem&, int32_t plane) const;
 	void render(RenderSystem&) const override;
 	void bubble_tick();
 };

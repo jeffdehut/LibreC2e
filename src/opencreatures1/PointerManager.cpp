@@ -1,10 +1,14 @@
 #include "PointerManager.h"
 
+#include "GameVersion.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 
 #include "MacroManager.h"
+#include "C2Creatures.h"
+#include "C2Fixes.h"
 #include "MessageManager.h"
 #include "ViewportManager.h"
 #include "common/backend/BackendEvent.h"
@@ -30,6 +34,10 @@ void PointerManager::update() {
 	Object* obj = g_engine_context.objects->try_get(m_pointer_tool);
 	if (!obj) {
 		return;
+	}
+
+	if (is_c2()) {
+		update_hand_pose(*obj);
 	}
 
 	auto worldx = g_engine_context.viewport->window_x_to_world_x(m_screenx);
@@ -79,7 +87,39 @@ void PointerManager::update() {
 	}
 }
 
+// Creatures 2: the hand's grab and release animations follow whether it really holds something,
+// whatever way that changed: a drop, a creature taking what it held, a held object deleted, a drop
+// into a cabin. (Clicks used to start them, so a pickup that was refused, or a hold ended by anything
+// but the hand's own drop, left the hand showing the wrong picture.)
+void PointerManager::update_hand_pose(Object& hand) {
+	auto* held = g_engine_context.objects->try_get(m_carried_object);
+	if (held && held->carrier != m_pointer_tool) {
+		// no longer the hand's: forget it
+		m_carried_object = {};
+		held = nullptr;
+	}
+	if (held) {
+		m_last_held = held->uid;
+	}
+	if (!held && !g_engine_context.objects->try_get(m_edited_object)) {
+		// visible to creatures again once it holds nothing (batch 4, Q7)
+		hand.attr = static_cast<uint8_t>(hand.attr & ~ATTR_INVISIBLE);
+	}
+	if (static_cast<bool>(held) == m_was_holding) {
+		return;
+	}
+	m_was_holding = static_cast<bool>(held);
+	Object* target = held ? held : g_engine_context.objects->try_get(m_last_held);
+	const auto script = static_cast<ScriptNumber>(held ? SCRIPT_POINTER_PICKUP : SCRIPT_POINTER_DROP);
+	if (!(target && g_engine_context.macros->queue_script(&hand, &hand, target->family, target->genus, target->species, script))) {
+		g_engine_context.macros->queue_script(&hand, &hand, script);
+	}
+}
+
 void PointerManager::run_hand_script(Object* target, int32_t event) {
+	if (is_c2() && (event == SCRIPT_POINTER_PICKUP || event == SCRIPT_POINTER_DROP)) {
+		return; // update_hand_pose does these, from what the hand really holds
+	}
 	auto* hand = g_engine_context.objects->try_get(m_pointer_tool);
 	if (!hand) {
 		return;
@@ -157,10 +197,70 @@ Object* find_object_under_pointer(float worldx, float worldy, uint8_t required_a
     return best;
 }
 
+static Creature* creature_under(float x, float y) {
+	for (auto* obj : *g_engine_context.objects) {
+		if (auto* c = obj->as_creature(); c && c->body && c->get_bbox().has_point_modx(x, y, CREATURES1_WORLD_WIDTH)) {
+			return c;
+		}
+	}
+	return nullptr;
+}
+
+void PointerManager::throw_speed(int32_t& vx, int32_t& vy) const {
+	const double TICK = is_c2() ? 0.1 : 0.09; // a tick (C2-TICK-001)
+	auto cap = [](float v) { return static_cast<int32_t>(std::clamp(std::trunc(v), -50.f, 50.f)); };
+	vx = vy = 0;
+	if (m_move_dx != 0 || m_move_dy != 0) { // a test's own figure
+		vx = cap(m_move_dx);
+		vy = cap(m_move_dy);
+		return;
+	}
+	if (m_hand_samples.size() < 2) {
+		if (std::getenv("OPENC2_TEST_FLICK")) fmt::print("TEST [Flick] no samples ({})\n", m_hand_samples.size());
+		return;
+	}
+	const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	const auto& last = m_hand_samples.back();
+	if (now - last.time > TICK) {
+		if (std::getenv("OPENC2_TEST_FLICK")) fmt::print("TEST [Flick] stopped {:.3f}s before\n", now - last.time);
+		return; // the hand had stopped before letting go: a plain drop
+	}
+	// the hand's movement over about the last tick, as pixels per tick
+	const HandSample* from = &m_hand_samples.front();
+	for (const auto& h : m_hand_samples) {
+		if (last.time - h.time <= TICK * 1.5) {
+			from = &h;
+			break;
+		}
+	}
+	const double span = last.time - from->time;
+	if (span <= 0.005) {
+		return;
+	}
+	float dx = last.x - from->x;
+	const float width = static_cast<float>(CREATURES1_WORLD_WIDTH);
+	if (dx > width / 2) dx -= width;
+	if (dx < -width / 2) dx += width;
+	const double per_tick = TICK / span;
+	vx = cap(static_cast<float>(dx * per_tick));
+	vy = cap(static_cast<float>((last.y - from->y) * per_tick));
+	if (std::getenv("OPENC2_TEST_FLICK")) {
+		fmt::print("TEST [Flick] throw {} {} from {} samples over {:.3f}s\n", vx, vy, m_hand_samples.size(), span);
+	}
+}
+
 void PointerManager::handle_event(const BackendEvent& event) {
+	if (event.type == eventmousemove) {
+		// where the hand is in the world, so a zoomed view throws as far as the hand moved in it
+		auto& view = *g_engine_context.viewport;
+		const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		m_hand_samples.push_back({now, view.window_x_to_world_x(event.x), view.window_y_to_world_y(event.y)});
+		std::erase_if(m_hand_samples, [now](const HandSample& h) { return now - h.time > 0.3; });
+	}
 	if (event.type == eventmousemove || event.type == eventmousebuttondown || event.type == eventmousebuttonup) {
 		m_screenx = event.x;
 		m_screeny = event.y;
+		m_have_move = true;
 	}
 	if ((m_over_interface || m_locked) && (event.type == eventmousebuttondown || event.type == eventmousebuttonup)) {
 		return;
@@ -180,6 +280,14 @@ void PointerManager::handle_event(const BackendEvent& event) {
 		if (g_engine_context.objects->try_get(m_carried_object)) {
 			g_engine_context.messages->hand_message(m_pointer_tool, m_carried_object, MESSAGE_DROP);
 			run_hand_script(g_engine_context.objects->try_get(m_carried_object), SCRIPT_POINTER_DROP);
+		} else if (is_c2() && creature_under(worldx, worldy)) {
+			// selects it, and only script decides about lifting (C2-UI-051)
+			auto* creature = creature_under(worldx, worldy);
+			g_engine_context.world->current_norn = creature->uid;
+			if (C2Creatures::can_lift(*creature)) {
+				g_engine_context.messages->hand_message(m_pointer_tool, creature->uid, MESSAGE_PICKUP);
+			}
+			run_hand_script(creature, SCRIPT_POINTER_PICKUP);
 		} else if (Object* obj = find_object_under_pointer(worldx, worldy, ATTR_MOUSEABLE)) {
 			g_engine_context.messages->hand_message(m_pointer_tool, obj->uid, MESSAGE_PICKUP);
 			run_hand_script(obj, SCRIPT_POINTER_PICKUP);
@@ -257,6 +365,18 @@ void PointerManager::handle_event(const BackendEvent& event) {
 		// TODO: move this into some sort of generic spatial query system, shared with
 		// ENUM, ESEE, collisions, etc.
 		Object* best_object = find_object_under_pointer(worldx, worldy, ATTR_ACTIVATEABLE);
+
+		// the power pods (2 9 16 to 20) can't be clicked in the original; with the switch the
+		// hand opens one as a creature does (a later update allowed it)
+		if (is_c2() && !best_object && C2Fixes::on(C2Fixes::HAND_POWER_PODS)) {
+			for (auto* pod : *g_engine_context.objects) {
+				if (pod->family == 2 && pod->genus == 9 && pod->species >= 16 && pod->species <= 20 && pod->get_part(0) &&
+					pod->get_bbox().has_point_modx(worldx, worldy, CREATURES1_WORLD_WIDTH)) {
+					g_engine_context.messages->hand_message(m_pointer_tool, pod->uid, MESSAGE_ACTIVATE1);
+					return;
+				}
+			}
+		}
 
 		if (best_object) {
 			auto bbox = best_object->get_bbox();

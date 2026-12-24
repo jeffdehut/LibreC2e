@@ -23,6 +23,9 @@ struct StimulusV1;
 
 // the plane of whatever the hand is holding (batch 2, Q12; batch 3, Q21)
 constexpr int32_t HAND_PLANE = 9999;
+// the drawing layer of the hand and what it carries (over the bubbles' layer 2)
+constexpr int32_t LAYER_HAND = 3;
+int32_t hand_layer(const Object&);
 
 enum MovementStatus {
 	MOVEMENT_AUTONOMOUS = 0,
@@ -159,6 +162,7 @@ class Object {
 	void creature_stim_disappoint(Object* refused_by);
 
 	void vehicle_grab_passengers();
+	void vehicle_load_creature(Creature&);
 	void vehicle_drop_passengers();
 	void vehicle_teleport_passengers(float x, float y);
 

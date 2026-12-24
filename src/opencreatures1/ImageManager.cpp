@@ -1,6 +1,7 @@
 #include "ImageManager.h"
 
 #include "EngineContext.h"
+#include "GameVersion.h"
 #include "PathManager.h"
 #include "common/Ascii.h"
 #include "common/Exception.h"
@@ -10,10 +11,12 @@
 #include "common/io/FileWriter.h"
 #include "fileformats/ImageUtils.h"
 #include "fileformats/paletteFile.h"
+#include "fileformats/s16Image.h"
 #include "fileformats/sprImage.h"
 
 #include <algorithm>
 #include <filesystem>
+#include <set>
 #include <fmt/core.h>
 
 namespace fs = std::filesystem;
@@ -25,6 +28,9 @@ ImageManager::ImageManager() {
 static ImageGallery build_gallery(const std::string& name, int32_t absolute_base, const std::vector<int32_t>& offsets, const MultiImage& images) {
 	// stupid simple atlas-ing, can make this better
 
+	// The frames side by side in one row; or, when that row would be wider than textures can
+	// be (some Creatures 2 sprite files), in rows of at most kMaxRow
+	constexpr int32_t kMaxRow = 8192;
 	int32_t total_width = 0;
 	int32_t max_height = 0;
 	for (const auto& img : images) {
@@ -33,20 +39,40 @@ static ImageGallery build_gallery(const std::string& name, int32_t absolute_base
 			max_height = img.height;
 		}
 	}
+	std::vector<Rect2i> locations;
+	int32_t texture_width = total_width, texture_height = max_height;
+	if (total_width <= 2 * kMaxRow) {
+		int32_t x = 0;
+		for (const auto& img : images) {
+			locations.push_back(Rect2i{x, 0, img.width, img.height});
+			x += img.width;
+		}
+	} else {
+		int32_t x = 0, y = 0, row_height = 0;
+		texture_width = 0;
+		for (const auto& img : images) {
+			if (x > 0 && x + img.width > kMaxRow) {
+				x = 0;
+				y += row_height;
+				row_height = 0;
+			}
+			locations.push_back(Rect2i{x, y, img.width, img.height});
+			x += img.width;
+			row_height = std::max(row_height, img.height);
+			texture_width = std::max(texture_width, x);
+		}
+		texture_height = y + row_height;
+	}
 
 	ImageGallery gallery;
 	gallery.name = name;
 	gallery.absolute_base = absolute_base;
 	gallery.offsets = offsets;
-	gallery.texture = get_backend()->createTexture(total_width, max_height);
+	gallery.texture = get_backend()->createTexture(texture_width, texture_height);
 
-	int32_t current_x = 0;
-	for (const auto& img : images) {
-		Rect2i location{
-			current_x,
-			0,
-			img.width,
-			img.height};
+	for (size_t index = 0; index < images.size(); ++index) {
+		const auto& img = images[index];
+		const Rect2i location = locations[index];
 		gallery.texture_locations.push_back(location);
 		// the visible part: pixels that aren't palette entry 0, the see-through colour
 		Rect2i bounds{0, 0, img.width, img.height};
@@ -71,7 +97,6 @@ static ImageGallery build_gallery(const std::string& name, int32_t absolute_base
 			// Creatures 1 has a few sprites with 0x0 size at end of files
 			get_backend()->updateTexture(gallery.texture, location, img);
 		}
-		current_x += img.width;
 	}
 	gallery.source = std::make_shared<const MultiImage>(images);
 	return gallery;
@@ -82,6 +107,9 @@ ImageGallery make_gallery(const std::string& name, int32_t absolute_base, const 
 }
 
 void ImageManager::load_default_palette() {
+	if (is_c2()) {
+		return; // Creatures 2's sprites are 16-bit colour, with no palette
+	}
 	auto palette_dta_path = g_engine_context.paths->find_path(PATH_TYPE_IMAGE, "PALETTE.DTA");
 	if (palette_dta_path.empty()) {
 		throw Exception("Couldn't find PALETTE.DTA");
@@ -125,6 +153,40 @@ MultiImage ImageManager::load_images(const GalleryOrigin& origin, std::vector<in
 	if (origin.image_count > 0) {
 		// part of one file
 		const std::string name = origin.files.empty() ? std::string() : origin.files.front();
+		if (is_c2()) {
+			// Creatures 2's 16-bit sprite files (C2-SFC-031): the gallery's frames from the first
+			auto path = g_engine_context.paths->find_path(PATH_TYPE_IMAGE, name + ".s16");
+			if (path.empty()) {
+				throw Exception(fmt::format("Couldn't find image {:?}", name));
+			}
+			FileReader in(path);
+			MultiImage all = ReadS16File(in);
+			if (origin.absolute_base < 0 || static_cast<size_t>(origin.absolute_base) > all.size() || (origin.background && static_cast<size_t>(origin.absolute_base + origin.image_count) > all.size())) {
+				throw Exception(fmt::format("Image {:?} has {} frames, not {} from {}", name, all.size(), origin.image_count, origin.absolute_base));
+			}
+			// C2-FIX-272: a range longer than the file is accepted, clamped to the file, and
+			// every number past the file's last image is a blank one (logged once per file)
+			const auto available = std::min(all.size() - static_cast<size_t>(origin.absolute_base), static_cast<size_t>(origin.image_count));
+			MultiImage part(all.begin() + origin.absolute_base, all.begin() + origin.absolute_base + static_cast<ptrdiff_t>(available));
+			if (available < static_cast<size_t>(origin.image_count)) {
+				static std::set<std::string> told;
+				if (told.insert(name).second) {
+					fmt::print("WARNING: image file {:?} has {} images; the range {} from {} is clamped, the rest are blank\n", name, all.size(), origin.image_count, origin.absolute_base);
+				}
+				Image blank;
+				blank.width = blank.height = 1;
+				blank.format = all.empty() ? if_rgb555 : all.front().format;
+				blank.colorkey = Color{0, 0, 0, 255};
+				blank.data = shared_array<uint8_t>(2);
+				blank.data[0] = blank.data[1] = 0;
+				part.resize(static_cast<size_t>(origin.image_count), blank);
+			}
+			if (origin.background) {
+				part = {ImageUtils::StitchBackground(part)};
+			}
+			offsets.assign(part.size(), 0);
+			return part;
+		}
 		auto path = g_engine_context.paths->find_path(PATH_TYPE_IMAGE, name + ".spr");
 		if (path.empty()) {
 			throw Exception(fmt::format("Couldn't find image {:?}", name));
@@ -167,6 +229,11 @@ MultiImage ImageManager::load_images(const GalleryOrigin& origin, std::vector<in
 	return images;
 }
 
+void ImageManager::forget(const std::string& name) {
+	const auto lower = to_ascii_lowercase(name);
+	std::erase_if(m_cache, [&](const auto& entry) { return to_ascii_lowercase(entry.first.name) == lower; });
+}
+
 bool ImageManager::has_spr_image(const std::string& name) {
 	return !g_engine_context.paths->find_path(PATH_TYPE_IMAGE, to_ascii_lowercase(name) + ".spr").empty();
 }
@@ -196,6 +263,51 @@ void ImageManager::add_joined_spr_image(std::string name, const std::vector<std:
 	}
 }
 
+std::vector<int32_t> ImageManager::add_joined_s16(const std::string& name, const std::vector<std::string>& sources, const std::function<uint16_t(uint16_t, bool)>& change) {
+	MultiImage images;
+	std::vector<int32_t> bases;
+	for (const auto& source : sources) {
+		bases.push_back(numeric_cast<int32_t>(images.size()));
+		const auto path = g_engine_context.paths->find_path(PATH_TYPE_IMAGE, source + ".s16");
+		if (path.empty()) {
+			throw Exception(fmt::format("Couldn't find image {:?}", source));
+		}
+		FileReader in(path);
+		for (auto& image : ReadS16File(in)) {
+			const bool rgb565 = image.format == if_rgb565;
+			auto* pixels = reinterpret_cast<uint16_t*>(image.data.data());
+			for (size_t i = 0; i < image.data.size() / 2; ++i) {
+				pixels[i] = change(pixels[i], rgb565);
+			}
+			images.push_back(std::move(image));
+		}
+	}
+	bases.push_back(numeric_cast<int32_t>(images.size()));
+	const auto lower = to_ascii_lowercase(name);
+	ImageGalleryKey key{lower, 0, numeric_cast<int32_t>(images.size())};
+	m_cache[key] = build_gallery(lower, 0, std::vector<int32_t>(images.size(), 0), images);
+	return bases;
+}
+
+ImageGallery ImageManager::get_charset_rgb(uint32_t background, uint32_t text, uint32_t alias) {
+	const auto rgb = [](uint32_t c) {
+		Color out{};
+		out.r = static_cast<uint8_t>(c >> 16);
+		out.g = static_cast<uint8_t>(c >> 8);
+		out.b = static_cast<uint8_t>(c);
+		out.a = 255;
+		return out;
+	};
+	const auto saved = m_default_palette;
+	m_default_palette = shared_array<Color>(256);
+	m_default_palette[1] = rgb(background);
+	m_default_palette[2] = rgb(text);
+	m_default_palette[3] = rgb(alias);
+	auto gallery = get_charset_dta(background ? 1 : 0, 2, 3);
+	m_default_palette = saved;
+	return gallery;
+}
+
 ImageGallery ImageManager::get_charset_dta(uint32_t bgcolor, uint32_t textcolor, uint32_t aliascolor) {
 	// TODO: cache this?
 
@@ -205,11 +317,18 @@ ImageGallery ImageManager::get_charset_dta(uint32_t bgcolor, uint32_t textcolor,
 	}
 
 	auto images = ImageUtils::ReadImage(path);
+	size_t character = 0;
 	for (auto& i : images) {
 		if (i.format != if_index8) {
 			throw Exception("Expected charset.dta to have format if_index8");
 		}
 		i.palette = m_default_palette;
+		// C2-FIX-308: Creatures 2's font has control characters 0, 8, 9 and 10 filled with a value
+		// that means no colour; draw them as nothing. (Other values above 2 are the second colour, below.)
+		if (is_c2() && (character == 0 || (character >= 8 && character <= 10))) {
+			std::fill(i.data.begin(), i.data.end(), uint8_t{0}); // 0 becomes the background below
+		}
+		++character;
 		for (ptrdiff_t j = 0; j < numeric_cast<ptrdiff_t>(i.data.size()); ++j) {
 			if (i.data[j] == 0) {
 				i.data[j] = numeric_cast<uint8_t>(bgcolor);

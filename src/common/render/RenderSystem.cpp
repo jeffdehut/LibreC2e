@@ -27,12 +27,9 @@ void RenderSystem::draw(const DrawConfig& config) {
 		if (left->z != right->z) {
 			return left->z < right->z;
 		}
-		if (left->tex != right->tex) {
-			return left->tex < right->tex;
-		}
-		if (left->type != right->type) {
-			return left->type < right->type;
-		}
+		// Ties go by the order things were added (render_list keeps m_render_items' order, and
+		// the items' addresses rise with it). Breaking them by texture made a creature's parts on
+		// the same plane swap whenever a part's picture changed: a still Grendel flickered.
 		return left < right;
 	});
 
@@ -113,6 +110,16 @@ void RenderSystem::add(const RenderItem& item_, LayerIndex layer) {
 	RenderItem item{item_};
 	item.layer = layer;
 	m_render_items.push_back(item);
+}
+
+void RenderSystem::offset_since(size_t from, float dx, float dy) {
+	for (size_t i = from; i < m_render_items.size(); ++i) {
+		auto& item = m_render_items[i];
+		if (item.type == RenderItem::RENDER_TEXTURE || item.type == RenderItem::RENDER_RECT) {
+			item.dest.x += dx;
+			item.dest.y += dy;
+		}
+	}
 }
 
 void RenderSystem::clear() {

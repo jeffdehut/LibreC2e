@@ -37,6 +37,7 @@ constexpr double TICKS_PER_SECOND = 1000.0 / 90.0;
 constexpr float SPEEDS[] = {0.25f, 0.5f, 1, 2, 4, 8, 16, 64};
 
 std::unique_ptr<Recording::Player> s_player;
+bool s_compact_recordings = true;
 double s_position = 0; // the tick being shown, with its fraction while playing
 int s_direction = 0; // 1 forwards, -1 backwards, 0 paused
 int s_speed = 2; // in SPEEDS
@@ -756,13 +757,15 @@ void toggle_recording() {
 	std::strftime(when, sizeof(when), "%Y-%m-%d %H.%M.%S", std::localtime(&now));
 	const auto path = folder() / (fs::path(get_world_file_name()).stem().string() + " " + when + Recording::EXTENSION);
 	try {
-		Recording::start(path);
+		Recording::start(path, s_compact_recordings);
 	} catch (const std::exception& e) {
 		GameUI::show_message(fmt::format("Couldn't start recording: {}", e.what()));
 	}
 }
 
 void menu_items() {
+	ImGui::MenuItem("Compact recordings", nullptr, &s_compact_recordings, !Recording::recording());
+	ImGui::SetItemTooltip("Compact: picture every 4 ticks, biology every 64, checkpoint every 30 game minutes. Smooth playback and event tracking retained. Turn off for full detail.");
 	if (ImGui::MenuItem(Recording::recording() ? "Stop recording" : "Record this world", nullptr, Recording::recording(), !playing_back())) {
 		toggle_recording();
 	}
@@ -906,7 +909,9 @@ void render(RenderSystem& system) {
 		if (!g.has_frame(item.frame)) {
 			continue;
 		}
-		system.add(HdArt::render_item(g, item.frame, item.x, item.y, item.z));
+		auto rendered = HdArt::render_item(g, item.frame, item.x, item.y, item.z);
+		rendered.layer = item.layer;
+		system.add(rendered);
 		const Rect2f box{item.x, item.y, static_cast<float>(g.width(item.frame)), static_cast<float>(g.height(item.frame))};
 		auto [it, added] = s_boxes.emplace(item.owner, box);
 		if (!added) {
@@ -930,7 +935,7 @@ void render(RenderSystem& system) {
 	if (Rect2f body; s_selected && box_of(s_selected, body)) {
 		constexpr int FACE = 56;
 		const int32_t left = static_cast<int32_t>(body.x + body.width / 2) - FACE / 2;
-		const int32_t top = std::clamp(static_cast<int32_t>(body.y + body.height * 0.3f) - FACE / 2, 0, CREATURES1_WORLD_HEIGHT - FACE);
+		const int32_t top = std::clamp(static_cast<int32_t>(body.y + body.height * 0.3f) - FACE / 2, 0, world_height() - FACE);
 		s_face.look_at(Rect2i{left, top, FACE, FACE}, FACE, FACE);
 		s_face.render(system);
 	}
@@ -950,7 +955,7 @@ void render(RenderSystem& system) {
 				s_eye_y += (ty - s_eye_y) * follow;
 			}
 			const int32_t left = static_cast<int32_t>(s_eye_x) - EYE_WIDTH / 2;
-			const int32_t top = std::clamp(static_cast<int32_t>(s_eye_y) - EYE_HEIGHT / 2, 0, CREATURES1_WORLD_HEIGHT - EYE_HEIGHT);
+			const int32_t top = std::clamp(static_cast<int32_t>(s_eye_y) - EYE_HEIGHT / 2, 0, world_height() - EYE_HEIGHT);
 			s_eye.look_at(Rect2i{left, top, EYE_WIDTH, EYE_HEIGHT}, EYE_WIDTH, EYE_HEIGHT);
 			s_eye.render(system);
 		}
@@ -992,6 +997,7 @@ void testing() {
 	std::sscanf(test, "%f,%f", &seconds, &fraction);
 	const double now = ImGui::GetTime();
 	if (stage == 0 && now > 1) {
+		if (std::getenv("OPENCREATURES1_TEST_FULL_RECORDING")) s_compact_recordings = false;
 		toggle_recording();
 		stage = 1;
 	} else if (stage == 1 && now > 1 + seconds) {

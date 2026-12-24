@@ -992,6 +992,14 @@ TEST_F(EngineWorldBatch, LooseWorldsMoveIntoTheirFoldersWithABackup) {
     EXPECT_EQ(organise_world_files(), 0); // nothing left to move
 }
 
+TEST_F(EngineWorldBatch, GenomesWithADna1HeaderBreed) {
+    fs::create_directories(dir / "Genetics");
+    const std::string gene{"gene\x01\x04\x01\x00\x00\x00\x07", 11};
+    write_persistent_file(dir / "Genetics" / "momA.gen", "dna1" + gene + gene + "gend");
+    EXPECT_EQ(genome_gene_bytes("momA").size(), 2u);
+    EXPECT_FALSE(make_child_genome("momA", "").empty());
+}
+
 TEST_F(EngineWorldBatch, CrossoverKeepsFlagsAndOrderAndClonesAreExact) {
     fs::create_directories(dir / "Genetics");
     // 30 mutable genes (no duplicating or leaving out), numbered, with a little data each
@@ -1011,4 +1019,237 @@ TEST_F(EngineWorldBatch, CrossoverKeepsFlagsAndOrderAndClonesAreExact) {
             EXPECT_EQ(child[i][9], genes[i][9]); // the flags byte never mutates
         }
     }
+}
+
+#include "CreatureSprites.h"
+#include "fileformats/sfc/CGallery.h"
+#include "fileformats/sfc/Creature.h"
+TEST_F(EngineWorldBatch, BodyPartMetadataRefreshSeesInstalledAndReplacedBreedFiles) {
+    fs::create_directories(dir / "Images");
+    sfc::CreatureV1 creature;
+    creature.moniker = "TEST"; creature.genus = 1; creature.sex = 2; creature.age = 0;
+    creature.gallery = std::make_shared<sfc::CGalleryV1>();
+    for (int i = 0; i < 12; ++i) {
+        sfc::ImageV1 image{};
+        image.width = 2; image.height = 2;
+        creature.gallery->images.push_back(image);
+    }
+    refresh_creature_sprite_metadata();
+    EXPECT_THROW(creature_body_part_sprites_for_saved_gallery(creature), Exception);
+    const std::string sprite{"\x01\x00\x0a\x00\x00\x00\x02\x00\x02\x00\x01\x02\x03\x04", 14};
+    for (char part = 'A'; part <= 'L'; ++part)
+        write_persistent_file(dir / "Images" / (std::string(1, part) + "404.spr"), sprite);
+    refresh_creature_sprite_metadata();
+    const auto names = creature_body_part_sprites_for_saved_gallery(creature);
+    ASSERT_EQ(names.size(), 12u);
+    EXPECT_EQ(names[0], "A404"); EXPECT_EQ(names[11], "L404");
+    // Replacing a previously known slot changes its dimensions as well.
+    std::string wider = sprite;
+    wider[6] = 3; wider.append(2, '\x01');
+    write_persistent_file(dir / "Images/A404.spr", wider);
+    refresh_creature_sprite_metadata();
+    EXPECT_THROW(creature_body_part_sprites_for_saved_gallery(creature), Exception);
+    creature.gallery->images[0].width = 3;
+    EXPECT_NO_THROW(creature_body_part_sprites_for_saved_gallery(creature));
+}
+
+#include "FamilyIndex.h"
+#include <chrono>
+TEST(FamilyIndex, TenThousandGenerationsAndIndexReplacement) {
+    std::map<std::string,Family::Member> members;
+    for(int i=0;i<10000;++i) {
+        auto& m=members["N"+std::to_string(i)];m.moniker="N"+std::to_string(i);
+        m.mother=i ? "N"+std::to_string(i-1) : "";m.name="Name"+std::to_string(i);
+    }
+    FamilyIndex index;index.rebuild(members);
+    EXPECT_EQ(index.depths.at("N9999"),9999);
+    const auto start=std::chrono::steady_clock::now();
+    for(int repeat=0;repeat<10;++repeat)for(int i=0;i<10000;++i)
+        ASSERT_EQ(index.depths.at("N"+std::to_string(i)),i);
+    const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
+    std::cout << "100,000 genealogy lookups, 10,000 generations: " << elapsed << " ms\n";
+    EXPECT_TRUE(index.names.count("Name9999"));
+    EXPECT_EQ(index.children.at("N5"),(std::vector<std::string>{"N6"}));
+    members.clear();members["A"].mother="B";members["B"].mother="A";members["B"].name="Beta";
+    index.rebuild(members);
+    EXPECT_EQ(index.depths.size(),2u);EXPECT_EQ(index.depths.at("A"),0);
+    EXPECT_FALSE(index.names.count("Name9999"));EXPECT_TRUE(index.names.count("Beta"));
+}
+TEST(FamilyIndex, SameParentTwiceAndUnknownParentsDoNotBlockGeneration) {
+    std::map<std::string,Family::Member> members;
+    members["A"].mother="unknown";members["B"].mother=members["B"].father="A";
+    FamilyIndex index;index.rebuild(members);
+    EXPECT_EQ(index.depths.at("B"),1);EXPECT_EQ(index.children.at("A").size(),1u);
+}
+
+#include "BreedLibrary.h"
+#include "fileformats/sfc/Body.h"
+#include "fileformats/sfc/Limb.h"
+// Breeds that use the same slot digit are kept apart: the game's are adopted into the
+// library, a breed installed over a slot doesn't replace the one there, and saved creatures
+// find their own breed by its body data.
+TEST_F(EngineWorldBatch, BreedLibraryKeepsSameSlotBreedsApart) {
+    BreedLibrary::set_folder(dir / "Breeds");
+    const std::string sprite{"\x01\x00\x0a\x00\x00\x00\x02\x00\x02\x00\x01\x02\x03\x04", 14};
+    // a breed's 12 female baby parts for slot 3, every attachment point `v`
+    auto install = [&](const fs::path& root, unsigned v) {
+        for (char part = 'A'; part <= 'L'; ++part) {
+            const std::string stem = std::string(1, part) + "403";
+            write_persistent_file(root / "Images" / (stem + ".spr"), sprite);
+            std::string att;
+            for (int line = 0; line < 10; ++line) {
+                for (int n = 0; n < (part == 'B' ? 12 : 4); ++n) att += std::to_string(v) + (n + 1 < (part == 'B' ? 12 : 4) ? " " : "\r\n");
+            }
+            write_persistent_file(root / "Body Data" / (stem + ".att"), att);
+        }
+    };
+    // a saved creature whose body data is all `v`
+    auto saved = [&](unsigned v, unsigned head = 0) {
+        sfc::CreatureV1 c;
+        c.moniker = "1ABC"; c.genus = 1; c.sex = 2; c.age = 0;
+        c.gallery = std::make_shared<sfc::CGalleryV1>();
+        for (int i = 0; i < 12; ++i) {
+            sfc::ImageV1 image{};
+            image.width = 2; image.height = 2;
+            c.gallery->images.push_back(image);
+        }
+        c.body = std::make_shared<sfc::BodyV1>();
+        for (auto& p : c.body->body_data) for (auto& f : p) f = {static_cast<int8_t>(v), static_cast<int8_t>(v)};
+        auto chain = [&](int n) {
+            std::shared_ptr<sfc::LimbV1> first, *slot = &first;
+            for (int i = 0; i < n; ++i) {
+                *slot = std::make_shared<sfc::LimbV1>();
+                for (auto& d : (*slot)->limb_data) d = {static_cast<uint8_t>(v), static_cast<uint8_t>(v), static_cast<uint8_t>(v), static_cast<uint8_t>(v)};
+                slot = &(*slot)->next;
+            }
+            return first;
+        };
+        c.head = chain(1);
+        if (head) for (auto& d : c.head->limb_data) d = {static_cast<uint8_t>(head), static_cast<uint8_t>(head), static_cast<uint8_t>(head), static_cast<uint8_t>(head)};
+        c.left_thigh = chain(3); c.right_thigh = chain(3); c.left_arm = chain(2); c.right_arm = chain(2);
+        return c;
+    };
+
+    install(dir, 1); // the game's own slot 3
+    EXPECT_TRUE(BreedLibrary::poll(true));
+    const auto breeds = BreedLibrary::library_breeds();
+    ASSERT_EQ(breeds.size(), 1u);
+    const int32_t game = breeds[0];
+    EXPECT_EQ(BreedLibrary::slot(game), 3);
+    EXPECT_TRUE(fs::exists(dir / "Breeds" / ("Slot 3 " + BreedLibrary::key(game)) / "Body Data" / "A403.att"));
+    EXPECT_TRUE(fs::exists(dir / "Images" / "A403.spr")); // copied, not moved
+    EXPECT_FALSE(BreedLibrary::poll(true)); // nothing new
+
+    install(dir / "Breeds" / "Community", 2); // another breed using slot 3
+    EXPECT_TRUE(BreedLibrary::poll(true));
+    ASSERT_EQ(BreedLibrary::library_breeds().size(), 2u);
+    const int32_t community = BreedLibrary::library_breeds()[0] == game ? BreedLibrary::library_breeds()[1] : BreedLibrary::library_breeds()[0];
+    EXPECT_EQ(BreedLibrary::name(community), "Community");
+
+    // the same sprite sizes, so the body data decides
+    auto names = creature_body_part_sprites_for_saved_gallery(saved(2));
+    ASSERT_EQ(names.size(), 12u);
+    EXPECT_EQ(BreedLibrary::breed_of_sprite(names[0]), community);
+    EXPECT_EQ(names[0], "A403@" + BreedLibrary::key(community));
+    EXPECT_TRUE(fs::equivalent(g_engine_context.paths->find_path(PATH_TYPE_IMAGE, names[0] + ".spr"),
+        dir / "Breeds" / "Community" / "Images" / "A403.spr"));
+    names = creature_body_part_sprites_for_saved_gallery(saved(1));
+    EXPECT_EQ(BreedLibrary::breed_of_sprite(names[11]), game);
+
+    // a breed sharing all but its head with another is matched as a whole, not region by region
+    install(dir / "Breeds" / "Shares Body", 2);
+    {
+        std::string att;
+        for (int line = 0; line < 10; ++line) att += "5 5 5 5\r\n";
+        write_persistent_file(dir / "Breeds" / "Shares Body" / "Body Data" / "A403.att", att);
+    }
+    EXPECT_TRUE(BreedLibrary::poll(true));
+    names = creature_body_part_sprites_for_saved_gallery(saved(2, 5));
+    EXPECT_EQ(BreedLibrary::name(BreedLibrary::breed_of_sprite(names[0])), "Shares Body");
+    EXPECT_EQ(BreedLibrary::name(BreedLibrary::breed_of_sprite(names[1])), "Shares Body");
+    EXPECT_EQ(BreedLibrary::name(BreedLibrary::breed_of_sprite(names[11])), "Shares Body");
+
+    // breeds with the same sizes and body data for this creature are told apart by their genes
+    install(dir / "Breeds" / "Twin", 2);
+    write_persistent_file(dir / "Breeds" / "Twin" / "Images" / "A003.spr", sprite); // another part of it differs
+    const std::string gene_a{"gene\x01\x04\x01\x00\x00\x00\x07", 11}, gene_b{"gene\x01\x04\x01\x00\x00\x00\x09", 11};
+    write_persistent_file(dir / "Breeds" / "Community" / "Genetics" / "mum3.gen", gene_a + "gend");
+    write_persistent_file(dir / "Breeds" / "Twin" / "Genetics" / "mum3.gen", gene_b + "gend");
+    EXPECT_TRUE(BreedLibrary::poll(true));
+    const std::string own = gene_b + "gend";
+    const std::vector<uint8_t> genome(own.begin(), own.end());
+    names = creature_body_part_sprites_for_saved_gallery(saved(2), &genome);
+    EXPECT_EQ(BreedLibrary::name(BreedLibrary::breed_of_sprite(names[0])), "Twin");
+    fs::remove_all(dir / "Breeds" / "Twin");
+    fs::remove_all(dir / "Breeds" / "Shares Body");
+    EXPECT_TRUE(BreedLibrary::poll(true));
+
+    // a third breed installed over the game's slot 3: the first stays in the library
+    install(dir, 3);
+    EXPECT_TRUE(BreedLibrary::poll(true));
+    ASSERT_EQ(BreedLibrary::library_breeds().size(), 3u);
+    const int32_t replacement = BreedLibrary::candidates(3).front();
+    EXPECT_NE(replacement, game);
+    EXPECT_NE(replacement, community);
+    names = creature_body_part_sprites_for_saved_gallery(saved(1));
+    EXPECT_EQ(BreedLibrary::breed_of_sprite(names[0]), game);
+
+    // genes give the slot; a parent's breed using it is kept, otherwise the game's current one
+    EXPECT_EQ(BreedLibrary::resolve({3, 3, -1, 3}, {{community, community, community, community}}),
+        (std::array<int32_t, 4>{community, community, -1, community}));
+    EXPECT_EQ(BreedLibrary::resolve({3, 3, 3, 3}, {}), (std::array<int32_t, 4>{replacement, replacement, replacement, replacement}));
+    EXPECT_EQ(BreedLibrary::resolve({2, 2, 2, 2}, {{community, community, community, community}}), (std::array<int32_t, 4>{2, 2, 2, 2}));
+    EXPECT_EQ(BreedLibrary::fallbacks(community), (std::vector<int32_t>{community, 3, 2, 1, 0}));
+
+    // remembered by key across sessions
+    BreedLibrary::remember("1ABC", {community, game, 3, -1});
+    const auto community_key = BreedLibrary::key(community), game_key = BreedLibrary::key(game);
+    BreedLibrary::set_folder(dir / "Breeds");
+    BreedLibrary::poll(true);
+    const auto known = BreedLibrary::remembered("1ABC");
+    EXPECT_EQ(BreedLibrary::key(known[0]), community_key);
+    EXPECT_EQ(BreedLibrary::key(known[1]), game_key);
+    EXPECT_EQ(known[2], 3);
+    EXPECT_EQ(known[3], -1);
+
+    // a child's regions take the breed of the parent that gave each its gene, even though the
+    // parents' genes name the same slot: the generation byte tells whose gene it is
+    {
+        auto parent = [&](const std::string& moniker, uint8_t generation) {
+            std::vector<std::vector<uint8_t>> genes;
+            for (uint8_t id = 0; id < 200; ++id) {
+                if (id % 50 == 25) genes.push_back({'g', 'e', 'n', 'e', 2, 2, id, generation, 0, 0, static_cast<uint8_t>(id / 50), 3});
+                else genes.push_back({'g', 'e', 'n', 'e', 1, 4, id, generation, 0, 0, 0, 0});
+            }
+            save_genome_bytes(moniker, genes);
+        };
+        fs::create_directories(dir / "Genetics");
+        parent("momA", 1);
+        parent("dadA", 2);
+        BreedLibrary::remember("momA", {game, game, game, game});
+        BreedLibrary::remember("dadA", {community, community, community, community});
+        bool mother = false, father = false;
+        for (int n = 0; n < 60; ++n) {
+            const auto child = make_child_genome("momA", "dadA");
+            const auto genes = genome_gene_bytes(child);
+            const auto known = BreedLibrary::remembered(child);
+            for (const auto& g : genes) {
+                if (g[4] != 2 || g[5] != 2) continue;
+                EXPECT_EQ(known[g[10]], g[7] == 1 ? game : community);
+                (g[7] == 1 ? mother : father) = true;
+            }
+        }
+        EXPECT_TRUE(mother);
+        EXPECT_TRUE(father);
+    }
+
+    // a breed taken out of the library is no longer offered
+    fs::remove_all(dir / "Breeds" / "Community");
+    EXPECT_TRUE(BreedLibrary::poll(true));
+    EXPECT_EQ(BreedLibrary::library_breeds().size(), 2u);
+    // a game that hasn't opened the library, as in tests, records nothing
+    BreedLibrary::set_folder(dir / "Unopened");
+    BreedLibrary::remember("1ABC", {3, 3, 3, 3});
+    EXPECT_FALSE(fs::exists(dir / "Unopened"));
+    BreedLibrary::set_folder({});
 }

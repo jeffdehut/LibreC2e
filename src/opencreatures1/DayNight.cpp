@@ -2,6 +2,7 @@
 
 #include "EngineContext.h"
 #include "GameUI.h"
+#include "GameVersion.h"
 #include "ImageManager.h"
 #include "MapManager.h"
 #include "PathManager.h"
@@ -1222,7 +1223,8 @@ struct LightMap {
 std::map<const void*, LightMap> s_maps;
 
 bool ready(SDL_Renderer* renderer) {
-	if (!renderer || GameUI::options().classic_layout || !GameUI::options().day_and_night) {
+	// not in Creatures 2 for now: its world is too varied for this lighting (Jeff, 16 Nov)
+	if (!renderer || is_c2() || GameUI::options().classic_layout || !GameUI::options().day_and_night) {
 		return false;
 	}
 	if (s_world.generation != g_engine_context.generation()) {

@@ -41,6 +41,11 @@ struct Options {
 	bool sound_in_background = false; // the original goes quiet in the background
 	// the modern layout's day and night: light and shadow over the world (not in the original)
 	bool day_and_night = true;
+	// Creatures 2's four toolbars (C2-UI-020), each shown or hidden alone, and their labels
+	bool standard_bar = true, pointer_bar = true, applets_bar = true, favourites_bar = true;
+	bool text_labels = false;
+	// the original's developer menus (World, Testing), shown only with its developer permission
+	bool developer_menus = false;
 };
 Options& options();
 void load_options();
@@ -55,6 +60,7 @@ void tick();
 
 // Whether the game is paused (the toolbar's Pause / Resume).
 bool paused();
+bool metric_units();
 void set_paused(bool paused);
 // How many times faster than normal the game runs: 1, 2 or 4. The original has no speed
 // setting; this is an addition.

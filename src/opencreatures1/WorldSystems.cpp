@@ -1,7 +1,11 @@
 #include "WorldSystems.h"
 #include "Wolfling.h"
 
+#include "C2Creatures.h"
+#include "C2Fixes.h"
+#include "C2World.h"
 #include "EngineContext.h"
+#include "GameVersion.h"
 #include "PathManager.h"
 #include "SFCSerialization.h"
 #include "WorldState.h"
@@ -130,6 +134,9 @@ void world_systems_tick() {
 }
 
 int32_t creature_health_percent(const Creature& creature) {
+	if (is_c2()) {
+		return creature.dead ? 0 : C2Creatures::chemical(creature, 72) * 100 / 255; // C2-IMP-016
+	}
 	if (creature.dead || !creature.biochemistry) {
 		return 0;
 	}
@@ -186,11 +193,23 @@ void save_world(const std::string& file_name) {
 	const auto old = get_world_file_name();
 	const auto old_folder = fs::is_directory(world_folder(old)) ? world_folder(old) : folder;
 	copy_world_companions(old_folder, world_folder(valid), old, valid);
-	auto sfc = sfc_dump_everything();
-	VectorWriter out;
-	sfc::write_sfc_v1_file(out, sfc);
-	const auto& bytes = out.vector();
+	std::vector<uint8_t> bytes;
+	if (is_c2()) {
+		bytes = C2World::save_bytes();
+	} else {
+		auto sfc = sfc_dump_everything();
+		VectorWriter out;
+		sfc::write_sfc_v1_file(out, sfc);
+		bytes = out.vector();
+	}
 	write_persistent_file(destination, bytes.data(), bytes.size());
+	if (is_c2()) {
+		C2Fixes::save_to(world_folder(valid));
+		const auto creatures = C2Creatures::save_bytes();
+		write_persistent_file(world_folder(valid) / (valid + ".creatures.dat"), creatures.data(), creatures.size());
+		std::error_code ignored;
+		fs::remove(world_folder(valid) / (valid + ".creatures.txt"), ignored); // the older companion
+	}
 	Wolfling::save_for_world(valid);
 	if (valid.find(".autosave.") == std::string::npos) {
 		write_persistent_file(folder / "openc1-continue.txt", valid + "\n");

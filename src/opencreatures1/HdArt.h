@@ -37,6 +37,11 @@ bool enabled();
 // How many NAME@2x.s32 files were found.
 size_t file_count();
 
+// A creature's sprite file is its 12 body parts' joined end to end, under its moniker, so its
+// frames are found in those parts' NAME@2x.s32 files. Any part without one stays at 1x. They
+// show the parts' own colours: a creature's pigment genes tint only its 1x frames.
+void set_creature_parts(const std::string& moniker, const std::vector<std::string>& parts);
+
 // The higher-resolution frame for one of a gallery's frames, or nullptr: draw the 1x frame.
 const Frame* frame(const ImageGallery& gallery, int32_t index);
 // What to draw for one of a gallery's frames at a world position: its higher-resolution frame,

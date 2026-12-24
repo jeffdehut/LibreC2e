@@ -214,7 +214,7 @@ void serialize_map(Ctx&& ctx) {
 			fmt::print("WARN [SFCLoader] map background absolute base = {}, expected 0", ctx.sfc.map->background->absolute_base);
 		}
 		// TODO: do any C1 metarooms have non-standard sizes?
-		if (background.width(0) != CREATURES1_WORLD_WIDTH || background.height(0) != CREATURES1_WORLD_HEIGHT) {
+		if (background.width(0) != CREATURES1_WORLD_WIDTH || background.height(0) != world_height()) {
 			throw Exception(fmt::format("Expected Creatures 1 background size to be 8352x1200 but got {}x{}", background.width(0), background.height(0)));
 		}
 		g_engine_context.map->set_background(background);
@@ -262,9 +262,9 @@ DullPart sfc_load_entity(const sfc::EntityV1* part) {
 	if (part->x >= CREATURES1_WORLD_WIDTH) {
 		throw Exception(fmt::format("Expected x to be between [0, {}), but got {}", CREATURES1_WORLD_WIDTH, part->x));
 	}
-	// if (part->y >= CREATURES1_WORLD_HEIGHT) {
+	// if (part->y >= world_height()) {
 	// 	// unless this is the pointer then we're fine
-	// 	throw Exception(fmt::format("Expected y to be between [0, {}), but got {}", CREATURES1_WORLD_HEIGHT, part->y));
+	// 	throw Exception(fmt::format("Expected y to be between [0, {}), but got {}", world_height(), part->y));
 	// }
 
 	auto gallery = g_engine_context.images->get_image(

@@ -12,6 +12,8 @@ struct Creature;
 // The kits (Clean Specs/BATCH3-ANSWERS.md, Q11-Q13). In the original each kit is a separate
 // program that talks to the game; here they're windows inside the game. Each works on the
 // selected creature, its "subject".
+class KitPreferences;
+
 namespace Kits {
 
 // items for the Tools menu and buttons for the toolbar, one per kit
@@ -59,7 +61,14 @@ void inject(Creature& creature, size_t mixture, int dose = 128);
 
 // opens or closes a kit by its toolbar name ("Hatchery", "Owner", ...), and whether it's open
 void toggle(const std::string& name);
+// starts a kit, or brings its window to the front if it is running (C2-UI-030)
+void open_or_raise(const std::string& name);
+// the kits' remembered settings (places, pages, Observation alarms)
+KitPreferences& preferences();
 bool is_open(const std::string& name);
+// whether the kit's button can be pressed now: in Creatures 2 by its condition number (a creature
+// selected, the game not paused, the kit unlocked by a power-up), C2-UI-034
+bool kit_enabled(const std::string& name);
 
 // names from the game's own files: chemicals.str and decision.str
 std::string chemical_name(size_t chemical);
@@ -72,5 +81,9 @@ void open_for_testing(const std::string& names);
 void world_changed();
 // Flush death snapshots before replacing a world or shutting down.
 void flush_records();
+
+// a Creatures 2 kit's page, remembered between openings; the cover first in classic mode
+bool page(const char* label);
+void cover(const char* bitmap_name);
 
 } // namespace Kits

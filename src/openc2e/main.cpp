@@ -80,7 +80,21 @@ int main(int argc, char* argv[]) {
 			world.paused = false;
 			resumed = true;
 		}
+		const auto before_tick = world.tickcount;
 		engine.tick();
+		// Test hooks: OPENC2E_C2_SCRIPT runs once at tick OPENC2E_C2_SCRIPT_TICK (default 20);
+		// OPENC2E_C2_PROBE runs every OPENC2E_C2_PROBE_EVERY ticks (default 100). Output goes to stdout.
+		if (world.tickcount != before_tick) {
+			static const char* script = std::getenv("OPENC2E_C2_SCRIPT");
+			static const char* probe = std::getenv("OPENC2E_C2_PROBE");
+			static const auto script_tick = std::getenv("OPENC2E_C2_SCRIPT_TICK") ? std::strtoul(std::getenv("OPENC2E_C2_SCRIPT_TICK"), nullptr, 10) : 20;
+			static const auto probe_every = std::getenv("OPENC2E_C2_PROBE_EVERY") ? std::strtoul(std::getenv("OPENC2E_C2_PROBE_EVERY"), nullptr, 10) : 100;
+			const auto elapsed = world.tickcount - initial_tick;
+			if (script && elapsed == script_tick)
+				fmt::print("C2 SCRIPT @{}: {}\n", world.tickcount, engine.executeNetwork(script));
+			if (probe && probe_every && elapsed % probe_every == 0)
+				fmt::print("C2 PROBE @{}: {}\n", world.tickcount, engine.executeNetwork(probe));
+		}
 		if (engine.done || (duration > 0 && std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(duration))) {
 			return false;
 		}

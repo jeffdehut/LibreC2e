@@ -1,7 +1,9 @@
 #include "Recording.h"
 #include <optional>
 #include "Creature.h"
+#include "GameVersion.h"
 #include "HdArt.h"
+#include "BreedLibrary.h"
 
 #include "CreatureGenetics.h"
 #include "../../../third_party/librecreatures/C1Palette.h"
@@ -77,7 +79,7 @@ static SkeletonPose skeleton_pose_for(const Creature& c) {
 	auto roots = chain_roots(c);
 	for (size_t i = 0; i < roots.size(); ++i) {
 		for (Limb* l : chain_limbs(roots[i])) {
-			pose.chains[i].push_back({&l->limb_data, l->pose()});
+			pose.chains[i].push_back({&l->limb_data, is_c2() ? l->pose() % 10 : l->pose()});
 		}
 	}
 	return pose;
@@ -87,7 +89,7 @@ void Creature::reposition() {
 	// Sprites wrap independently; the simulation's planted foot must wrap too.
 	// Otherwise a visible creature can accumulate x > world width and lose hearing,
 	// sight and room lookup. Preserve deliberately off-world holding positions.
-	if (!unplaced && footy >= 0 && footy <= CREATURES1_WORLD_HEIGHT)
+	if (!unplaced && footy >= 0 && footy <= world_height())
 		footx = (footx % CREATURES1_WORLD_WIDTH + CREATURES1_WORLD_WIDTH) % CREATURES1_WORLD_WIDTH;
 	auto pose = skeleton_pose_for(*this);
 	auto positions = position_skeleton(pose, !downfoot_right, footx, footy);
@@ -100,7 +102,7 @@ void Creature::reposition() {
 		auto limbs = chain_limbs(roots[i]);
 		for (size_t j = 0; j < limbs.size(); ++j) {
 			limbs[j]->set_position(numeric_cast<float>(positions.chains[i][j].x), numeric_cast<float>(positions.chains[i][j].y));
-			limbs[j]->set_z_order(numeric_cast<int32_t>(z_order) + skeleton_z_offset(static_cast<CreatureLimbChain>(i), j, current_facing));
+			limbs[j]->set_z_order(numeric_cast<int32_t>(z_order) + (is_c2() ? skeleton_z_offset_c2 : skeleton_z_offset)(static_cast<CreatureLimbChain>(i), j, current_facing));
 		}
 	}
 
@@ -174,7 +176,10 @@ void Creature::update_frames() {
 		auto* saved = static_cast<BodyPart*>(part);
 		saved->angle = pose_values[i];
 		saved->view = frame;
-		if (part == head.get()) {
+		if (part == head.get() && is_c2()) {
+			// twelve sets of ten: expression and eyes (C2-REND-036)
+			frame += 10 * (2 * expression + 1 - (eyes_open ? 1 : 0));
+		} else if (part == head.get()) {
 			// expressions show on the front-facing head: frame 10 or 11, or 12 for the angry
 			// face (LibreCreatures row 88)
 			if (frame == 8 && (expression == 1 || expression == 2 || expression == 3)) {
@@ -364,6 +369,18 @@ void Creature::settle_on_limits() {
 		g_engine_context.sounds->play_uncontrolled_sound("step", get_body_bbox());
 	}
 
+	if (is_c2()) {
+		// Creatures 2 tests a wall at the creature's reference point, not its body box
+		// (C2-TERR-019): the foot stops at the wall, and turning beside a shut door doesn't
+		// shove the whole body about 55 pixels away from it. Being stopped is felt as a bump.
+		const int32_t held = std::clamp(footx, limit.x, std::max(limit.x, limit.right() - 1));
+		if (held != footx) {
+			footx = held;
+			pushed_by_limit = true;
+			reposition();
+		}
+		return;
+	}
 	// The whole body is kept inside the limits horizontally, with no margin: pushed back by
 	// the overlap, or centred if it's wider than them. Being pushed back (not centred) is
 	// felt at the next sense update.
@@ -392,15 +409,24 @@ void Creature::set_pose_number(int32_t pose) {
 	set_pose_string(poses[numeric_cast<size_t>(pose)]);
 }
 
+// a creature animation's entries: two digits each in Creatures 1, three in Creatures 2 (C2-CMD-038)
+static size_t pose_digits() {
+	return is_c2() ? 3 : 2;
+}
+
 static int32_t animation_pose(const std::string& animation, size_t index) {
-	return (animation[index] - '0') * 10 + (animation[index + 1] - '0');
+	int32_t pose = 0;
+	for (size_t i = 0; i < pose_digits(); ++i) {
+		pose = pose * 10 + (animation[index + i] - '0');
+	}
+	return pose;
 }
 
 void Creature::set_pose_animation(const std::string& animation) {
 	const bool repeats = !animation.empty() && animation.back() == 'R';
 	const size_t digits = animation.size() - (repeats ? 1 : 0);
-	if (digits == 0 || digits % 2 != 0) {
-		throw Exception(fmt::format("Creature animation should be pairs of digits, but got {:?}", animation));
+	if (digits == 0 || digits % pose_digits() != 0) {
+		throw Exception(fmt::format("Creature animation should be groups of {} digits, but got {:?}", pose_digits(), animation));
 	}
 	for (size_t i = 0; i < digits; ++i) {
 		if (animation[i] < '0' || animation[i] > '9') {
@@ -408,8 +434,13 @@ void Creature::set_pose_animation(const std::string& animation) {
 		}
 	}
 	pose_animation = animation;
-	pose_animation_index = 2;
-	set_pose_number(animation_pose(animation, 0));
+	pose_animation_index = pose_digits();
+	// a pose the creature's genome doesn't have is passed over (Ettins and Grendels lack some of
+	// the Norn poses the shared creature scripts name)
+	const int32_t first = animation_pose(animation, 0);
+	if (first >= 0 && static_cast<size_t>(first) < poses.size() && !poses[static_cast<size_t>(first)].empty()) {
+		set_pose_number(first);
+	}
 }
 
 void Creature::walk() {
@@ -451,8 +482,10 @@ static void tick_pose(Creature& c) {
 		c.pose_animation_index = 0;
 	}
 	int32_t pose = animation_pose(c.pose_animation, c.pose_animation_index);
-	c.pose_animation_index += 2;
-	c.set_pose_number(pose);
+	c.pose_animation_index += pose_digits();
+	if (pose >= 0 && static_cast<size_t>(pose) < c.poses.size() && !c.poses[static_cast<size_t>(pose)].empty()) {
+		c.set_pose_number(pose);
+	}
 }
 
 void creature_tick_pose(Creature& c) {
@@ -486,7 +519,7 @@ Rect2f Creature::get_body_bbox() const {
 		// Keep a seam-crossing body contiguous around its ground point even though
 		// individual sprite coordinates are wrapped into the world's image range.
 		float x = part->x();
-		if (footy >= 0 && footy <= CREATURES1_WORLD_HEIGHT) {
+		if (footy >= 0 && footy <= world_height()) {
 			x = ground_x() + std::remainder(x - ground_x(), numeric_cast<float>(CREATURES1_WORLD_WIDTH));
 		}
 		left = std::min(left, x);
@@ -505,7 +538,9 @@ void Creature::render(RenderSystem& rendersystem) const {
 		if (Recording::g_capturing) {
 			Recording::note(part->gallery(), part->frame(), part->x(), part->y(), part->z_order());
 		}
-		rendersystem.add(HdArt::render_item(part->gallery(), part->frame(), part->x(), part->y(), part->z_order()));
+		auto item = HdArt::render_item(part->gallery(), part->frame(), part->x(), part->y(), part->z_order());
+		item.layer = hand_layer(*this); // a creature held by the hand is over everything
+		rendersystem.add(item);
 	}
 }
 
@@ -579,9 +614,12 @@ void Creature::serialize(SFCContext& ctx, sfc::CreatureV1* crea) {
 			g_engine_context.images->add_joined_spr_image(crea->gallery->filename, parts, "", &remap);
 		}
 		sprite_parts = parts;
+		HdArt::set_creature_parts(crea->gallery ? crea->gallery->filename : moniker, parts);
 		// the breeds (head, body, legs, arms) of its parts, for rebuilding the body as it ages
 		if (parts.size() == 12) {
-			breeds = {parts[0][3] - '0', parts[1][3] - '0', parts[2][3] - '0', parts[8][3] - '0'};
+			breeds = {BreedLibrary::breed_of_sprite(parts[0]), BreedLibrary::breed_of_sprite(parts[1]),
+				BreedLibrary::breed_of_sprite(parts[2]), BreedLibrary::breed_of_sprite(parts[8])};
+			BreedLibrary::remember(moniker, breeds);
 		}
 
 		// sorta implemented
@@ -629,8 +667,8 @@ void Creature::serialize(SFCContext& ctx, sfc::CreatureV1* crea) {
 		asleep = crea->asleep;
 
 		// sorta implemented
-		poses = crea->poses;
-		gait_animations = crea->gait_animations;
+		std::copy_n(crea->poses.begin(), std::min(crea->poses.size(), poses.size()), poses.begin());
+		std::copy_n(crea->gait_animations.begin(), std::min(crea->gait_animations.size(), gait_animations.size()), gait_animations.begin());
         auto trim_pose = [&](std::string& pose) {
             if (pose.size() > 15) {
                 fmt::print("WARN [SFCLoader] Truncating overlong pose for {} to 15 characters\n", moniker);
@@ -739,8 +777,8 @@ void Creature::serialize(SFCContext& ctx, sfc::CreatureV1* crea) {
 		crea->asleep = asleep;
 
 		// sorta implemented
-		crea->poses = poses;
-		crea->gait_animations = gait_animations;
+		std::copy_n(poses.begin(), std::min(poses.size(), crea->poses.size()), crea->poses.begin());
+		std::copy_n(gait_animations.begin(), std::min(gait_animations.size(), crea->gait_animations.size()), crea->gait_animations.begin());
 
 		// not implemented
 		crea->vocabulary = vocabulary;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/math/Rect.h"
+
 #include <stdint.h>
 #include <string>
 #include <vector>
@@ -32,6 +34,9 @@ constexpr int32_t PHOTO_HEIGHT = 140;
 std::vector<Photo> load(const std::string& moniker);
 void save(const std::string& moniker, const std::vector<Photo>& photos);
 
+// Jumps the view to the creature and gives the 120 x 140 world rectangle of its picture;
+// false if the creature can't be framed in the view. (take_photo's first half.)
+bool frame_creature(Creature& creature, Rect2i& rect);
 // Takes a photo of the creature: returns false if it can't be framed in the view.
 bool take_photo(Creature& creature);
 // A photo for the album without moving the view (the automatic birthday and life-stage

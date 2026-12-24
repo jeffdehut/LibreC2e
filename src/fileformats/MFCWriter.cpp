@@ -27,6 +27,20 @@ void MFCWriter::ascii_dword(const std::string& val) {
 	}
 }
 
+void MFCWriter::raw_mfcstring(const std::string& val) {
+	if (val.size() < 0xFF) {
+		::write8(m_out, val.size());
+	} else if (val.size() < 0xFFFF) {
+		::write8(m_out, 0xFF);
+		::write16le(m_out, val.size());
+	} else {
+		::write8(m_out, 0xFF);
+		::write16le(m_out, 0xFFFF);
+		::write32le(m_out, val.size());
+	}
+	m_out.write(val.c_str(), val.size());
+}
+
 void MFCWriter::ascii_mfcstring(const std::string& val) {
 	if (!is_valid_ascii(reinterpret_cast<const uint8_t*>(val.data()), val.size())) {
 		throw Exception(fmt::format("Invalid ASCII string: {:?}", val));
@@ -124,7 +138,12 @@ void MFCWriter::write_object(MFCObject* obj, std::type_index type) {
 	// object that's already been serialized
 	auto pid_it = m_pids.find(obj);
 	if (pid_it != m_pids.end()) {
-		::write16le(m_out, pid_it->second);
+		if (pid_it->second < 0x7FFF) {
+			::write16le(m_out, pid_it->second);
+		} else {
+			::write16le(m_out, 0x7FFF);
+			::write32le(m_out, pid_it->second);
+		}
 		return;
 	}
 
@@ -147,7 +166,12 @@ void MFCWriter::write_object(MFCObject* obj, std::type_index type) {
 		info.writefunc(obj, *this);
 	} else {
 		// new object of an existing class
-		::write16le(m_out, info.pid | 0x8000);
+		if (info.pid < 0x7FFF) {
+			::write16le(m_out, info.pid | 0x8000);
+		} else {
+			::write16le(m_out, 0x7FFF);
+			::write32le(m_out, info.pid | 0x80000000);
+		}
 		m_pids[obj] = m_next_pid++;
 		info.writefunc(obj, *this);
 	}

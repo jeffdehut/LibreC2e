@@ -1,5 +1,10 @@
 #include "HdArt.h"
 
+#include "EngineContext.h"
+#include "PathManager.h"
+#include "common/io/FileReader.h"
+#include "common/endianlove.h"
+
 #include "ImageGallery.h"
 #include "common/Ascii.h"
 
@@ -46,6 +51,12 @@ struct File {
 };
 
 std::map<std::string, File> s_files; // by sprite name, lower case ("eggs")
+// a creature's joined sprite file: the frames each body part's file stands for
+struct JoinedPart {
+	std::string name;
+	int32_t first = 0, count = 0;
+};
+std::map<std::string, std::vector<JoinedPart>> s_creatures; // by moniker, lower case
 std::deque<std::pair<File*, uint32_t>> s_queue;
 std::function<Texture(const std::vector<uint8_t>&, int32_t, int32_t)> s_loader;
 bool s_enabled = false;
@@ -179,6 +190,7 @@ const Frame* get(File& f, uint32_t frame) {
 void set_folders(const std::vector<fs::path>& folders) {
 	s_queue.clear();
 	s_files.clear();
+	s_creatures.clear();
 	std::error_code err;
 	for (const auto& folder : folders) {
 		if (folder.empty() || !fs::is_directory(folder, err)) {
@@ -219,7 +231,45 @@ size_t file_count() {
 	return s_files.size();
 }
 
+void set_creature_parts(const std::string& moniker, const std::vector<std::string>& parts) {
+	std::vector<JoinedPart> joined;
+	int32_t first = 0;
+	for (const auto& part : parts) {
+		const auto sprite = g_engine_context.paths->find_path(PATH_TYPE_IMAGE, part + ".spr");
+		if (sprite.empty()) {
+			return;
+		}
+		FileReader in(sprite);
+		const int32_t count = read16le(in);
+		const auto name = to_ascii_lowercase(part);
+		joined.push_back({name, first, count});
+		first += count;
+		// a library breed's art is in its own folder
+		if (!s_files.count(name)) {
+			if (auto path = g_engine_context.paths->find_path(PATH_TYPE_IMAGE, part + "@2x.s32"); !path.empty()) {
+				s_files[name].path = path;
+			}
+		}
+	}
+	s_creatures[to_ascii_lowercase(moniker)] = std::move(joined);
+}
+
 const Frame* frame(const ImageGallery& gallery, int32_t index) {
+	if (auto creature = s_creatures.find(gallery.name); creature != s_creatures.end() && gallery.has_frame(index)) {
+		const int32_t absolute = gallery.absolute_base + index;
+		for (const auto& part : creature->second) {
+			if (absolute < part.first || absolute >= part.first + part.count) {
+				continue;
+			}
+			File* f = file_for(part.name);
+			const int32_t start = part.first - gallery.absolute_base;
+			if (!f || !frames_match(*f, 0, part.count, [&](int32_t i) { return std::pair{gallery.width(start + i), gallery.height(start + i)}; })) {
+				return nullptr;
+			}
+			return get(*f, static_cast<uint32_t>(absolute - part.first));
+		}
+		return nullptr;
+	}
 	File* f = file_for(gallery.name);
 	if (!f || !gallery.has_frame(index) ||
 		!frames_match(*f, gallery.absolute_base, gallery.size(), [&](int32_t i) { return std::pair{gallery.width(i), gallery.height(i)}; })) {

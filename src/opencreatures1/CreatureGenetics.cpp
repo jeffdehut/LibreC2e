@@ -1,5 +1,8 @@
 #include "CreatureGenetics.h"
 
+#include "BreedLibrary.h"
+#include "HdArt.h"
+
 #include "CreatureSprites.h"
 #include "CreatureBiochemistry.h"
 #include "../../third_party/librecreatures/C1Palette.h"
@@ -81,13 +84,17 @@ std::vector<std::vector<uint8_t>> genome_gene_bytes(const std::string& moniker) 
 		return {};
 	}
 	FileReader in(path);
-	auto data = in.read_to_end();
+	return split_genes(in.read_to_end());
+}
+
+std::vector<std::vector<uint8_t>> split_genes(const std::vector<uint8_t>& data) {
 	// a Creatures 1 genome is "gene" records, then "gend"
 	std::vector<std::vector<uint8_t>> genes;
 	auto starts_with = [&](size_t pos, const char* tag) {
 		return pos + 4 <= data.size() && std::equal(tag, tag + 4, data.begin() + static_cast<ptrdiff_t>(pos));
 	};
-	size_t pos = 0;
+	// (some breed tools have written a "dna1" header, which the game's own genomes haven't)
+	size_t pos = starts_with(0, "dna1") ? 4 : 0;
 	while (pos < data.size() && starts_with(pos, "gene")) {
 		size_t next = pos + 4;
 		while (next < data.size() && !starts_with(next, "gene") && !starts_with(next, "gend")) {
@@ -217,7 +224,18 @@ std::vector<uint8_t> copy_with_mutation(const std::vector<uint8_t>& g) {
 
 } // namespace
 
-static std::string cross_genomes(const std::string& a, const std::string& b) {
+// The breeds of a creature in the world, or else those it was last built from
+static std::array<int32_t, 4> breeds_of(const std::string& moniker) {
+	for (auto* obj : *g_engine_context.objects) {
+		if (auto* c = obj->as_creature(); c && c->moniker == moniker) {
+			return c->breeds;
+		}
+	}
+	return BreedLibrary::remembered(moniker);
+}
+
+// `origins`: which parent (0 or 1) each body region's appearance gene came from, -1 if neither
+static std::string cross_genomes(const std::string& a, const std::string& b, std::array<int32_t, 4>& origins) {
 	auto pa = genome_gene_bytes(a);
 	if (pa.empty()) {
 		return {};
@@ -253,6 +271,10 @@ static std::string cross_genomes(const std::string& a, const std::string& b) {
 					break;
 				}
 				copied = identity(from[pos[active]]);
+				const auto& gene_copied = from[pos[active]];
+				if (gene_copied.size() > GENE_FLAGS + 1 && gene_copied[GENE_TYPE] == 2 && gene_copied[GENE_SUBTYPE] == 2 && gene_copied[GENE_FLAGS + 1] < 4) {
+					origins[gene_copied[GENE_FLAGS + 1]] = static_cast<int32_t>(active);
+				}
 				child.push_back(copy_with_mutation(from[pos[active]++]));
 			}
 			if (done || pos[active] >= from.size()) {
@@ -460,6 +482,15 @@ std::shared_ptr<sfc::CBrainV1> build_brain(genomeFile& genome, uint8_t sex) {
 		first += l.num_neurons;
 	}
 	return brain;
+}
+
+std::array<int32_t, 4> creature_breeds(Creature& c, genomeFile& genome) {
+	// a library breed using the gene's slot that the creature or its parents were built from
+	std::vector<std::array<int32_t, 4>> hints{c.breeds, BreedLibrary::remembered(c.moniker)};
+	for (const auto& parent : {c.mother, c.father}) {
+		hints.push_back(breeds_of(parent));
+	}
+	return BreedLibrary::resolve(appearance_breeds(genome, c.sex), hints);
 }
 
 std::array<int32_t, 4> appearance_breeds(genomeFile& genome, uint8_t sex) {
@@ -679,13 +710,13 @@ void build_body(Creature& c, const std::array<int32_t, 4>& breeds) {
 		// TODO: how the original picks sprites when one is missing isn't in the specs; try lower
 		// breeds, then male sprites, as openc2e does
 		std::string name;
-		for (int breed = std::max(0, breeds[REGION[i]]); breed >= 0 && name.empty(); --breed) {
-			name = creature_body_part_sprite(LETTERS[i], sex_digit, c.age, breed);
+		const auto tries = BreedLibrary::fallbacks(breeds[REGION[i]]);
+		for (size_t t = 0; t < tries.size() && name.empty(); ++t) {
+			name = creature_body_part_sprite(LETTERS[i], sex_digit, c.age, tries[t]);
 		}
-        if (name.empty() && (sex_digit & 4)) {
-            for (int breed = std::max(0, breeds[REGION[i]]); breed >= 0 && name.empty(); --breed)
-                name = creature_body_part_sprite(LETTERS[i], sex_digit & ~4, c.age, breed);
-        }
+		for (size_t t = 0; t < tries.size() && name.empty() && (sex_digit & 4); ++t) {
+			name = creature_body_part_sprite(LETTERS[i], sex_digit & ~4, c.age, tries[t]);
+		}
 		if (name.empty()) {
 			throw Exception(fmt::format("No body-part sprite for creature {} part {}", c.moniker, LETTERS[i]));
 		}
@@ -698,6 +729,7 @@ void build_body(Creature& c, const std::array<int32_t, 4>& breeds) {
 		g_engine_context.images->default_palette(), c.pigments[0], c.pigments[1], c.pigments[2], c.pigment_rotation, c.pigment_swap);
 	g_engine_context.images->add_joined_spr_image(c.moniker, names, c.moniker, &remap);
 	c.sprite_parts = names;
+	HdArt::set_creature_parts(c.moniker, names);
 	int32_t total = 0;
 	std::vector<int32_t> bases;
 	for (auto& n : names) {
@@ -748,6 +780,7 @@ void build_body(Creature& c, const std::array<int32_t, 4>& breeds) {
 	make_chain(c.left_arm, {8, 9});
 	make_chain(c.right_arm, {10, 11});
 	c.breeds = breeds;
+	BreedLibrary::remember(c.moniker, breeds);
 	c.update_frames();
 	c.reposition();
 }
@@ -806,7 +839,7 @@ ObjectHandle create_creature(const std::string& moniker, int32_t sex) {
 	c.brain = build_brain(*genome, c.sex); // brain receptor targets must exist during expression
 	express_genes(c, *genome, 0);
 	c.initialize_vocabulary(); // genus is now known, including Grendel word banks
-	build_body(c, appearance_breeds(*genome, c.sex));
+	build_body(c, creature_breeds(c, *genome));
 	c.load_voice();
 	c.history_moms_moniker = c.mother;
 	c.history_dads_moniker = c.father;
@@ -831,9 +864,20 @@ std::map<std::string, std::pair<std::string, std::string>> s_genome_parents;
 }
 
 std::string make_child_genome(const std::string& a, const std::string& b) {
-	auto child = cross_genomes(a, b);
+	std::array<int32_t, 4> origins{-1, -1, -1, -1};
+	auto child = cross_genomes(a, b, origins);
 	if (!child.empty()) {
 		s_genome_parents[child] = {a, b};
+		// Parents' breeds can share a slot digit, which the child's genes can't tell apart, so
+		// each region's breed is noted now, from the parent that gave it its gene.
+		const std::array<std::array<int32_t, 4>, 2> parents{breeds_of(a), b.empty() ? breeds_of(a) : breeds_of(b)};
+		std::array<int32_t, 4> breeds{-1, -1, -1, -1};
+		for (size_t r = 0; r < 4; ++r) {
+			breeds[r] = parents[origins[r] == 1 ? 1 : 0][r];
+		}
+		if (*std::max_element(breeds.begin(), breeds.end()) >= 0) {
+			BreedLibrary::remember(child, breeds);
+		}
 	}
 	return child;
 }

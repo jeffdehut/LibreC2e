@@ -1,5 +1,6 @@
 #pragma once
 
+#include "GameVersion.h"
 #include "common/math/Rect.h"
 
 #include <stdint.h>
@@ -7,7 +8,6 @@
 struct BackendEvent;
 
 static constexpr int CREATURES1_WORLD_WIDTH = 8352;
-static constexpr int CREATURES1_WORLD_HEIGHT = 1200;
 
 class ViewportManager {
   public:
@@ -37,7 +37,8 @@ class ViewportManager {
 
 	void set_scroll_position(int32_t scrollx, int32_t scrolly);
 	// centres the view on a world point, gliding there when smooth scrolling is on
-	void centre_on(float x, float y);
+	// (always_glide: glide within a screen even with smooth scrolling off, as Creatures 2's Goto)
+	void centre_on(float x, float y, bool always_glide = false);
 	float world_x_to_window_x(float) const;
 	float world_y_to_window_y(float) const;
 
@@ -45,7 +46,14 @@ class ViewportManager {
 	// and infinite scroll, which lifts the limits at the top and bottom of the world.
 	float scale = 1.0f;
 	bool smooth_scrolling = true;
+	// objects drawn between their last two ticks' places, so movement is smooth at any frame rate
+	// (the simulation is unchanged)
+	bool smooth_motion = true;
 	bool infinite_scroll = false;
+	// Creatures 2 classic's arrow keys (C2-UI-085): speed +2 a tick (+6 with Shift), three
+	// quarters of itself with no key, no top speed; set by the interface each frame
+	bool c2_keys = false;
+	bool scroll_fast = false;
 
 	void set_margin_top(float);
 	void set_margin_bottom(float);

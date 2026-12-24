@@ -214,6 +214,7 @@ add_library(openc2e-fileformats STATIC
 	src/fileformats/ImageUtils.cpp
 	src/fileformats/sfc/EXPFile.cpp
 	src/fileformats/sfc/SFCFile.cpp
+	src/fileformats/sfc/SFCFileV2.cpp
 )
 target_include_directories(openc2e-fileformats PRIVATE src/fileformats)
 target_link_libraries(openc2e-fileformats
@@ -227,6 +228,7 @@ add_executable(test_fileformats
 	src/fileformats/tests/CfgFileTest.cpp
 	src/fileformats/tests/MngTest.cpp
 	src/fileformats/tests/PrayTest.cpp
+	src/fileformats/tests/SfcV2Test.cpp
 	src/fileformats/tests/SprFileTest.cpp
 )
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "GNU")
@@ -403,6 +405,7 @@ add_library(opencreatures1_core STATIC
 	src/opencreatures1/CreatureBrain.cpp
 	src/opencreatures1/CreatureGenetics.cpp
 	src/opencreatures1/CreatureSkeleton.cpp
+	src/opencreatures1/BreedLibrary.cpp
 	src/opencreatures1/CreatureSprites.cpp
 	src/opencreatures1/DullPart.cpp
 	src/opencreatures1/EngineContext.cpp
@@ -410,6 +413,27 @@ add_library(opencreatures1_core STATIC
 	src/opencreatures1/MacroCommands.cpp
 	src/opencreatures1/MacroContext.cpp
 	src/opencreatures1/MacroManager.cpp
+	src/opencreatures1/C2Scripts.cpp
+	src/opencreatures1/C2Brain.cpp
+	src/opencreatures1/C2Cob.cpp
+	src/opencreatures1/C2Chemistry.cpp
+	src/opencreatures1/C2Creatures.cpp
+	src/opencreatures1/C2Export.cpp
+	src/opencreatures1/C2ExportFile.cpp
+	src/opencreatures1/C2Genetics.cpp
+	src/opencreatures1/C2Hatchery.cpp
+	src/opencreatures1/C2History.cpp
+	src/opencreatures1/C2Kits.cpp
+	src/opencreatures1/C2Fixes.cpp
+	src/opencreatures1/C2ScriptFixes.cpp
+	src/opencreatures1/C2OrganNames.cpp
+	src/opencreatures1/C2Population.cpp
+	src/opencreatures1/C2Language.cpp
+	src/opencreatures1/C2Music.cpp
+	src/opencreatures1/C2Rooms.cpp
+	src/opencreatures1/C2Strings.cpp
+	src/opencreatures1/C2World.cpp
+	src/opencreatures1/GameVersion.cpp
 	src/opencreatures1/MapManager.cpp
 	src/opencreatures1/MessageManager.cpp
 	src/opencreatures1/PathManager.cpp
@@ -435,6 +459,7 @@ add_library(opencreatures1_core STATIC
 	src/opencreatures1/objects/Blackboard.cpp
 	src/opencreatures1/objects/Bubble.cpp
 	src/opencreatures1/objects/CallButton.cpp
+	src/opencreatures1/objects/CompoundBubble.cpp
 	src/opencreatures1/objects/CompoundObject.cpp
 	src/opencreatures1/objects/Creature.cpp
 	src/opencreatures1/objects/CreatureLanguage.cpp
@@ -454,6 +479,7 @@ target_include_directories(opencreatures1_core PUBLIC src/opencreatures1)
 target_link_libraries(opencreatures1_core PUBLIC
 	openc2e-common
 	openc2e-fileformats
+	openc2e-mngmusic
 	imgui
 	ZLIB::ZLIB
 )
@@ -532,11 +558,15 @@ if(MINGW)
 	target_link_options(openc2e PRIVATE -mwindows)
 endif()
 
+add_executable(c1recording-convert src/opencreatures1/RecordingConvert.cpp)
+target_link_libraries(c1recording-convert opencreatures1_core)
+
 add_executable(test_opencreatures1
 	src/opencreatures1/tests/BiochemistryTest.cpp
 	src/opencreatures1/tests/ReproductionTest.cpp
 	src/opencreatures1/tests/RecordingTest.cpp
 	src/opencreatures1/tests/ExportTest.cpp
+	src/opencreatures1/tests/C2ExportTest.cpp
 	src/opencreatures1/tests/MacroTest.cpp
 	src/opencreatures1/tests/PickupTest.cpp
 	src/opencreatures1/tests/LiftTest.cpp
@@ -547,6 +577,13 @@ add_executable(test_opencreatures1
 	src/opencreatures1/tests/FeedingTest.cpp
 	src/opencreatures1/tests/BrainTest.cpp
 	src/opencreatures1/tests/KitStockTest.cpp
+	src/opencreatures1/tests/C2BrainTest.cpp
+	src/opencreatures1/tests/C2CobTest.cpp
+	src/opencreatures1/tests/C2ChemistryTest.cpp
+	src/opencreatures1/tests/C2GeneticsTest.cpp
+	src/opencreatures1/tests/C2RoomsTest.cpp
+	src/opencreatures1/tests/C2ScriptSkipTest.cpp
+	src/opencreatures1/tests/C2ScriptFixesTest.cpp
 	src/opencreatures1/tests/EngineWorldBatchTest.cpp
 	src/opencreatures1/tests/AnimationTest.cpp
 	src/opencreatures1/tests/ExpressionTest.cpp

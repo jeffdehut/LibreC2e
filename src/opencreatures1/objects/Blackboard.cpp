@@ -17,7 +17,7 @@ ObjectHandle g_editing_blackboard;
 // it teaches; OBV0 is the current slot.
 
 void Blackboard::blackboard_show_word(int32_t word_index) {
-	if (word_index < 0 || numeric_cast<size_t>(word_index) >= words.size()) {
+	if (word_index < 0 || numeric_cast<size_t>(word_index) >= word_count) {
 		throw Exception(fmt::format("Blackboard word index {} out of bounds", word_index));
 	}
 	current_word_index = word_index;
@@ -29,7 +29,7 @@ void Blackboard::blackboard_hide_word() {
 
 void Blackboard::blackboard_enable_edit() {
 	// the current word is cleared and the player's typing goes into it
-	if (obv0 < 0 || numeric_cast<size_t>(obv0) >= words.size()) {
+	if (obv0 < 0 || numeric_cast<size_t>(obv0) >= word_count) {
 		return;
 	}
 	current_word_index = obv0;
@@ -66,7 +66,7 @@ void Blackboard::type_backspace() {
 
 void Blackboard::blackboard_emit_eyesight(int32_t word_index) {
 	// every creature that can see the board is taught the word
-	if (word_index < 0 || numeric_cast<size_t>(word_index) >= words.size()) {
+	if (word_index < 0 || numeric_cast<size_t>(word_index) >= word_count) {
 		return;
 	}
 	const auto& word = words[numeric_cast<size_t>(word_index)];
@@ -80,7 +80,7 @@ void Blackboard::blackboard_emit_eyesight(int32_t word_index) {
 void Blackboard::blackboard_emit_earshot(int32_t word_index) {
 	// the board "says" the word in a 20-tick bubble, and, as LibreCreatures has it, every
 	// creature in earshot is taught it as one that sees the board is
-	if (word_index < 0 || numeric_cast<size_t>(word_index) >= words.size() || words[numeric_cast<size_t>(word_index)].text.empty()) {
+	if (word_index < 0 || numeric_cast<size_t>(word_index) >= word_count || words[numeric_cast<size_t>(word_index)].text.empty()) {
 		return;
 	}
 	const auto& word = words[numeric_cast<size_t>(word_index)];

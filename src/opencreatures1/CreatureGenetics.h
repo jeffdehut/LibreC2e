@@ -62,6 +62,11 @@ void seed_food_memory(Creature& c);
 
 // The four appearance breeds (head, body, legs, arms) from a genome, or -1 where there's no gene.
 std::array<int32_t, 4> appearance_breeds(genomeFile& genome, uint8_t sex);
+// A genome file's gene records
+std::vector<std::vector<uint8_t>> split_genes(const std::vector<uint8_t>& data);
+// The breeds to build a creature from (BreedLibrary): its appearance genes' slots, each kept
+// to the breed using that slot that the creature or its parents were built from
+std::array<int32_t, 4> creature_breeds(Creature& c, genomeFile& genome);
 
 // Builds or rebuilds the creature's body for its sex, age and breeds: the joined sprite file
 // and each part's body data from Body Data/*.att.

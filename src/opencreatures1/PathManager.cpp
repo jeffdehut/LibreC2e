@@ -1,5 +1,8 @@
 #include "PathManager.h"
 
+#include "BreedLibrary.h"
+#include "C2Cob.h"
+
 #include "common/Exception.h"
 #include "common/case_insensitive_filesystem.h"
 #include "common/io/FileWriter.h"
@@ -33,10 +36,21 @@ fs::path PathManager::find_path(PathType type, const std::string& name) {
 	if (m_main_dir.empty()) {
 		throw Exception("PathManager main_dir is not set!");
 	}
+	// a library breed's body part ("a048@3f2a9c1e0b7d.spr") is in its own folder
+	if (name.find('@') != std::string::npos) {
+		if (auto path = BreedLibrary::find(type, name); !path.empty()) {
+			return path;
+		}
+	}
 	auto dirname = append_path_type(m_main_dir, type);
 	std::error_code err;
 	// ignore error, just return empty path
-	return case_insensitive_filesystem::canonical(dirname / name, err);
+	auto found = case_insensitive_filesystem::canonical(dirname / name, err);
+	if (found.empty() && (type == PATH_TYPE_IMAGE || type == PATH_TYPE_SOUND)) {
+		// a sprite or sound an injected Creatures 2 agent brought (kept outside the game's folder)
+		return C2Cob::find_dependency(type, name);
+	}
+	return found;
 }
 
 std::vector<fs::path> PathManager::find_path_wildcard(PathType type, const std::string& pattern) {

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds LibreC2e.app for Apple Silicon Macs in build-mac/. When it starts, it finds your own
-# copy of Creatures 1 (or asks for its folder); none of the game is in the app.
+# copy of Creatures 1, or asks for a Creatures 1 or Creatures 2 folder; no game files are in the app.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build-mac"

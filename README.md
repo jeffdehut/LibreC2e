@@ -1,13 +1,14 @@
 # LibreC2e
 
-An open-source engine for playing **Creatures** (1996) on today's computers: macOS,
-Windows and Linux, with an iPad and iPhone build on the way. It's built on
-[openc2e](https://github.com/openc2e/openc2e) and folds in fixes from
+An open-source engine for playing **Creatures** (1996) and **Creatures 2** (1998) on
+today's computers: macOS, Windows and Linux, with an iPad and iPhone build on the way.
+It's built on [openc2e](https://github.com/openc2e/openc2e) and folds in fixes from
 [LibreCreatures](https://github.com/h4rm0n1c/LibreCreatures).
 
-**You need your own copy of Creatures 1** (for example the GOG release). This project
-contains none of the game: no pictures, sounds, worlds, genomes, scripts or text. When it
-starts, it finds your installation and plays the game from your files.
+**You need your own copy of the game you want to play**, Creatures 1 or Creatures 2 (for
+example the GOG releases). This project contains none of either game: no pictures, sounds,
+worlds, genomes, scripts or text. When it starts, it finds your installation and plays the
+game from your files.
 
 ## What it does
 
@@ -15,6 +16,17 @@ starts, it finds your installation and plays the game from your files.
   genetics, biochemistry, brains and language, eggs, breeding, the kits, and import and
   export of creatures, saving worlds in the original's format. The brains, biochemistry
   and genetics follow LibreCreatures' close reading of the original.
+- **Plays Creatures 2** from the original files: the world with its rooms, floors, lifts
+  and weather; Norns, Grendels and Ettins with their genetics, biochemistry, organs,
+  brains, learning and language; plants, critters and the ecology; eggs, the Hatchery and
+  breeding; agents (`.cob` files) through the Injector; import and export of creatures;
+  the kits (Health, Science, Breeder's, Ecology, Graveyard, Chronicles and the others);
+  and worlds saved in the original's `.sfc` format.
+  - **Rules for each world** (World > Creatures 2 Rules, in the modern layout):
+    **Original** plays as the original did, bugs included; **Repaired** fixes its bugs
+    (for example drinks that don't quench thirst, a retreat that never runs, and Ettin
+    and Grendel deaths that go unrecorded); **Improved** adds a few changes for easier
+    play. Each fix can also be switched on or off by itself.
 - **Eggs as files**, in LibreCreatures' `.egg` format: export the egg in the hand, import
   eggs from anyone. Every egg laid is kept, sorted by generation, and the family tree can
   save a copy of any Norn's egg, living or dead.
@@ -43,7 +55,14 @@ starts, it finds your installation and plays the game from your files.
 - **Fixes for the original's bugs**, many of them from LibreCreatures. The classic layout
   keeps the original's behaviour wherever it isn't a bug.
 
-## Latest changes — 27 October 2026
+## Latest changes — 23 December 2026
+
+- **Creatures 2 is playable**, in the classic layout (the original's own interface and
+  kits) or the modern one. See [`CHANGELOG.md`](CHANGELOG.md).
+- One program plays both games: give it either game's folder. File > Choose Another Game
+  asks again at the next start.
+
+## Earlier changes — 27 October 2026
 
 - The modern dock shows each creature's health and a pregnancy ring, with an egg badge
   and an estimated time to laying.
@@ -60,15 +79,21 @@ compatibility or guarantee unattended survival for every population or world.
 
 ## Getting started
 
-1. Install Creatures 1 (GOG, or your original copy).
+1. Install Creatures 1 or Creatures 2 (GOG, or your original copy).
 2. Build LibreC2e (below) and run it.
-3. It looks for your game in the usual places:
+3. For Creatures 1, it looks for your game in the usual places:
    - the original's own settings on Windows;
    - GOG and GOG Galaxy folders, and GOG's Mac app;
    - CrossOver and Wine bottles, and Lutris.
 
-   If it can't find the game, it asks you for the folder that has `Creatures.exe` in it,
-   and remembers your choice.
+   If it can't find the game, or you play Creatures 2, it asks you for the game's folder
+   (the one with `Creatures.exe` or `Creatures2.exe` in it) and remembers your choice.
+   To play the other game later, choose File > Choose Another Game, or start the program
+   with `--choose-game`. You can also give the folder on the command line:
+   `opencreatures1 "/path/to/Creatures 2"`.
+
+LibreC2e saves worlds and records into your game folder. Keep a backup copy of your
+installation if you'd like its original state preserved.
 
 On an iPad or iPhone, copy your Creatures folder into the app's folder: in Finder, select
 the device, choose Files, and drag the folder in. You can also use the Files app.
@@ -100,7 +125,8 @@ cmake --build build --target test_opencreatures1 && ctest --test-dir build
 ```
 
 Some tests check behaviour against the real game data. Point `OPENC1_GAME_DATA` at a
-Creatures 1 folder to run them; without it, they're skipped.
+Creatures 1 folder and `OPENC2_GAME_DATA` at a Creatures 2 folder to run them; without
+them, they're skipped.
 
 ## Legal
 
@@ -111,8 +137,9 @@ copyright holders, and nothing of the game is distributed here.
 - Where the classic layout shows the original's own wording, that wording is read from
   your installed copy at runtime. The source only holds fingerprints of those lines, plus
   our own wording to use when they aren't found.
-- The corrections to the shipped world's scripts work the same way. Each script is
-  recognised by a fingerprint, and the corrected version is rebuilt from your own copy.
+- The corrections to the shipped scripts work the same way, for both games. Each script,
+  or passage of a script, is recognised by a fingerprint, and the corrected version is
+  rebuilt from your own copy.
 
 ## Licence
 

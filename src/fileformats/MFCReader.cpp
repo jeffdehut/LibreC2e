@@ -35,6 +35,17 @@ void MFCReader::ascii_dword(std::string& out) {
 	}
 }
 
+void MFCReader::raw_mfcstring(std::string& out) {
+	uint32_t length = ::read8(m_in);
+	if (length == 0xFF) {
+		length = ::read16le(m_in);
+	}
+	if (length == 0xFFFF) {
+		length = ::read32le(m_in);
+	}
+	out = read_ascii(length);
+}
+
 void MFCReader::ascii_mfcstring(std::string& out) {
 	uint32_t length = ::read8(m_in);
 	if (length == 0xFF) {
@@ -115,10 +126,14 @@ void MFCReader::operator()(std::span<uint8_t> out) {
 }
 
 std::shared_ptr<MFCObject> MFCReader::read_object() {
-	uint16_t pid = ::read16le(m_in);
+	uint32_t pid = ::read16le(m_in);
 	if (pid == 0x7FFF) {
-		// 32-bit PIDs
-		throw Exception("32-bit ID support is not implemented");
+		// 32-bit IDs: a back-reference, or 0x80000000 + class ID for a new object
+		pid = ::read32le(m_in);
+		if (pid & 0x80000000) {
+			return read_new_object(pid & ~0x80000000);
+		}
+		return read_existing_object(pid);
 
 	} else if (pid == 0xFFFF) {
 		// new object of a new class
@@ -142,27 +157,31 @@ std::shared_ptr<MFCObject> MFCReader::read_object() {
 
 	} else if (pid & 0x8000) {
 		// new object of an existing class
-		pid = pid & ~0x8000;
-
-		auto it = m_classids.find(pid);
-		if (it == m_classids.end()) {
-			throw Exception(fmt::format("Reference to unknown class ID {}", pid));
-		}
-		// new object
-		auto classinfo = it->second;
-		std::shared_ptr<MFCObject> value = classinfo.newfunc();
-		m_objects.emplace_back(value);
-		classinfo.readfunc(value.get(), *this);
-		return value;
+		return read_new_object(pid & ~0x8000);
 
 	} else {
-		// existing object
-		if (pid >= m_objects.size()) {
-			throw Exception(fmt::format("Reference to object at ID {} which has not yet been read", pid));
-		}
-		if (m_classids.find(pid) != m_classids.end()) {
-			throw Exception(fmt::format("Referenced object ID {}, but it was a class", pid));
-		}
-		return m_objects[pid];
+		return read_existing_object(pid);
 	}
+}
+
+std::shared_ptr<MFCObject> MFCReader::read_new_object(uint32_t classid) {
+	auto it = m_classids.find(classid);
+	if (it == m_classids.end()) {
+		throw Exception(fmt::format("Reference to unknown class ID {}", classid));
+	}
+	auto classinfo = it->second;
+	std::shared_ptr<MFCObject> value = classinfo.newfunc();
+	m_objects.emplace_back(value);
+	classinfo.readfunc(value.get(), *this);
+	return value;
+}
+
+std::shared_ptr<MFCObject> MFCReader::read_existing_object(uint32_t pid) {
+	if (pid >= m_objects.size()) {
+		throw Exception(fmt::format("Reference to object at ID {} which has not yet been read", pid));
+	}
+	if (m_classids.find(pid) != m_classids.end()) {
+		throw Exception(fmt::format("Referenced object ID {}, but it was a class", pid));
+	}
+	return m_objects[pid];
 }

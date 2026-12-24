@@ -28,6 +28,8 @@ struct KitWindow {
 };
 
 std::map<int, KitWindow> s_windows;
+// where each kit's window goes when it opens (C2-KIT-003)
+std::map<int, std::pair<int, int>> s_places;
 bool s_handler_installed = false;
 
 // runs f with a kit window's interface context current, then puts the main one back
@@ -92,7 +94,11 @@ KitWindow* create(int id, const std::string& title) {
 		SDL_GetWindowPosition(all[0], &gx, &gy);
 	}
 	SDL_free(all);
-	SDL_SetWindowPosition(w.window, gx + 60 + 28 * (id % 8), gy + 80 + 24 * (id % 8));
+	if (auto place = s_places.find(id); place != s_places.end()) {
+		SDL_SetWindowPosition(w.window, place->second.first, place->second.second); // where it was last
+	} else {
+		SDL_SetWindowPosition(w.window, gx + 60 + 28 * (id % 8), gy + 80 + 24 * (id % 8));
+	}
 	SDL_StartTextInput(w.window);
 
 	ImGuiContext* previous = ImGui::GetCurrentContext();
@@ -111,7 +117,7 @@ KitWindow* create(int id, const std::string& title) {
 
 } // namespace
 
-void show(int id, const std::string& title, bool* open, bool on_top, int fixed_width, int fixed_height, const std::function<void()>& body) {
+void show(int id, const std::string& title, bool* open, bool on_top, int fixed_width, int fixed_height, const std::function<void()>& body, bool menu_bar) {
 	const bool fixed = fixed_width > 0 && fixed_height > 0;
 	auto it = s_windows.find(id);
 	KitWindow* w = it != s_windows.end() ? &it->second : create(id, title);
@@ -124,6 +130,7 @@ void show(int id, const std::string& title, bool* open, bool on_top, int fixed_w
 		int ww = 0, wh = 0;
 		SDL_GetWindowSize(w->window, &ww, &wh);
 		if (ww != fixed_width || wh != fixed_height) {
+			SDL_SetWindowMinimumSize(w->window, fixed_width, fixed_height);
 			SDL_SetWindowResizable(w->window, false);
 			SDL_SetWindowSize(w->window, fixed_width, fixed_height);
 		}
@@ -148,7 +155,7 @@ void show(int id, const std::string& title, bool* open, bool on_top, int fixed_w
 		ImGui::SetNextWindowPos(ImVec2(0, 0));
 		ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
 		const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings
-			| ImGuiWindowFlags_NoBringToFrontOnFocus;
+			| ImGuiWindowFlags_NoBringToFrontOnFocus | (menu_bar ? ImGuiWindowFlags_MenuBar : 0);
 		ImGui::Begin("##kit", nullptr, flags);
 		body();
 		ImGui::End();
@@ -209,6 +216,31 @@ void end_frame() {
 		}
 	}
 	destroy_retired(false);
+}
+
+void place(int id, int x, int y) {
+	s_places[id] = {x, y};
+}
+
+bool where(int id, int& x, int& y) {
+	auto it = s_windows.find(id);
+	if (it == s_windows.end() || !it->second.window) {
+		return false;
+	}
+	SDL_GetWindowPosition(it->second.window, &x, &y);
+	return true;
+}
+
+void hide(int id) {
+	if (auto it = s_windows.find(id); it != s_windows.end() && it->second.window) {
+		SDL_MinimizeWindow(it->second.window);
+	}
+}
+
+void raise(int id) {
+	if (auto it = s_windows.find(id); it != s_windows.end() && it->second.window) {
+		SDL_RaiseWindow(it->second.window);
+	}
 }
 
 void close_all() {

@@ -122,7 +122,7 @@ void ViewportManager::zoom_at(float factor, float winx, float winy) {
 		return;
 	}
 	// out no further than the world's height fills the view
-	const float fill = screen_dest.height / static_cast<float>(CREATURES1_WORLD_HEIGHT);
+	const float fill = screen_dest.height / static_cast<float>(world_height());
 	const float lowest = min_scale < 1 ? std::min(1.f, std::max(min_scale, fill)) : min_scale;
 	const float new_scale = std::clamp(scale * factor, lowest, MAX_SCALE);
 	if (new_scale == scale) {
@@ -144,6 +144,31 @@ void ViewportManager::zoom_at(float factor, float winx, float winy) {
 void ViewportManager::frame(float seconds) {
 	seconds = std::clamp(seconds, 0.f, 0.1f); // after a stall, don't jump
 	const float ticks = seconds / TICK_SECONDS;
+	if (c2_keys) {
+		const float c2_ticks = seconds / 0.1f;
+		const float accel = scroll_fast ? 6.f : 2.f;
+		auto c2_axis = [&](float& vel, bool minus, bool plus) {
+			if (minus) {
+				vel -= accel * c2_ticks;
+			}
+			if (plus) {
+				vel += accel * c2_ticks;
+			}
+			if (!minus && !plus) {
+				vel *= std::pow(0.75f, c2_ticks);
+				if (std::abs(vel) < 1) {
+					vel = 0;
+				}
+			}
+		};
+		c2_axis(scroll_velx, scroll_left, scroll_right);
+		c2_axis(scroll_vely, scroll_up, scroll_down);
+		fx += scroll_velx * c2_ticks;
+		fy += scroll_vely * c2_ticks;
+		if (scroll_velx != 0 || scroll_vely != 0) {
+			gliding = false;
+		}
+	}
 	// arrow keys: the same feel as before, now per tick of real time
 	auto key_axis = [&](float& vel, bool minus, bool plus) {
 		if (minus) {
@@ -160,12 +185,14 @@ void ViewportManager::frame(float seconds) {
 		}
 		vel = std::clamp(vel, -SCROLL_MAX, SCROLL_MAX);
 	};
-	key_axis(scroll_velx, scroll_left, scroll_right);
-	key_axis(scroll_vely, scroll_up, scroll_down);
-	fx += scroll_velx * ticks;
-	fy += scroll_vely * ticks;
-	if (scroll_velx != 0 || scroll_vely != 0) {
-		gliding = false;
+	if (!c2_keys) {
+		key_axis(scroll_velx, scroll_left, scroll_right);
+		key_axis(scroll_vely, scroll_up, scroll_down);
+		fx += scroll_velx * ticks;
+		fy += scroll_vely * ticks;
+		if (scroll_velx != 0 || scroll_vely != 0) {
+			gliding = false;
+		}
 	}
 
 	// the fling after a middle-button drag slows to a stop in about half a second
@@ -236,14 +263,14 @@ void ViewportManager::update() {
 	// can't go past top or bottom
 	if (infinite_scroll) {
 		// no limits, but keep the world somewhere on screen
-		fy = std::clamp(fy, static_cast<float>(-viewport_height + 32), static_cast<float>(CREATURES1_WORLD_HEIGHT - 32));
+		fy = std::clamp(fy, static_cast<float>(-viewport_height + 32), static_cast<float>(world_height() - 32));
 	} else if (fy < 0) {
 		fy = 0;
 		scroll_vely = 0;
 		pending_y = 0;
 		fling_vy = 0;
-	} else if (static_cast<float>(CREATURES1_WORLD_HEIGHT) - fy < static_cast<float>(viewport_height)) {
-		fy = static_cast<float>(std::max(0, CREATURES1_WORLD_HEIGHT - viewport_height));
+	} else if (static_cast<float>(world_height()) - fy < static_cast<float>(viewport_height)) {
+		fy = static_cast<float>(std::max(0, world_height() - viewport_height));
 		scroll_vely = 0;
 		pending_y = 0;
 		fling_vy = 0;
@@ -294,13 +321,13 @@ void ViewportManager::set_scroll_position(int32_t scrollx_, int32_t scrolly_) {
 	gliding = false;
 }
 
-void ViewportManager::centre_on(float x, float y) {
+void ViewportManager::centre_on(float x, float y, bool always_glide) {
 	// jumps are clamped to x 0 .. world width - view width, without wrapping (batch 4, Q17)
 	const int32_t targetx = std::clamp(numeric_cast<int32_t>(x) - main_camera.width / 2, 0, std::max(0, CREATURES1_WORLD_WIDTH - main_camera.width));
 	const int32_t targety = numeric_cast<int32_t>(y) - main_camera.height / 2;
 	// glide only to somewhere within a screen; further away, jump
 	const bool near = std::abs(targetx - scrollx) <= main_camera.width && std::abs(targety - scrolly) <= main_camera.height;
-	if (smooth_scrolling && near) {
+	if ((smooth_scrolling || always_glide) && near) {
 		gliding = true;
 		glide_x = targetx;
 		glide_y = targety;

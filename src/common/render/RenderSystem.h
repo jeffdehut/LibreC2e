@@ -49,4 +49,8 @@ class RenderSystem {
 	void add(const RenderItem&, LayerIndex layer);
 	void draw(const DrawConfig&);
 	void clear();
+	// how many items have been added this frame
+	size_t count() const { return m_render_items.size(); }
+	// moves the pictures and rectangles added since item `from` (an object drawn between ticks)
+	void offset_since(size_t from, float dx, float dy);
 };

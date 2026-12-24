@@ -1,6 +1,8 @@
 #include "SaveAndShare.h"
 
+#include "C2Export.h"
 #include "EngineContext.h"
+#include "GameVersion.h"
 #include "MacroManager.h"
 #include "CreatureGenetics.h"
 #include "CreatureSprites.h"
@@ -82,13 +84,31 @@ std::string export_file_name(const Creature& c) {
 			name += ch;
 		}
 	}
-	if (name.empty() || c.history_name == "<Un Named>") {
+	if (name.empty() || c.history_name == "<Un Named>" || c.history_name == "<UnNamed>") {
 		name = c.moniker;
 	}
 	return name;
 }
 
 void export_creature(Creature& c, bool remove_from_world, const std::string& path) {
+	if (is_c2()) {
+		// a Creatures 2 export (19-EGGS-AND-EXPORTS.md): the same steps, another file
+		const auto bytes = C2Export::export_bytes(c);
+		if (path.empty()) {
+			auto out = g_engine_context.paths->create_file(PATH_TYPE_MAIN, export_file_name(c) + ".exp");
+			out.write(bytes.data(), bytes.size());
+			out.close();
+		} else {
+			FileWriter out(path);
+			out.write(bytes.data(), bytes.size());
+			out.close();
+		}
+		fmt::print("INFO [Export] Exported {} to {}\n", c.moniker, path.empty() ? export_file_name(c) + ".exp" : path);
+		if (remove_from_world) {
+			remove_exported_creature(c);
+		}
+		return;
+	}
 	sfc::EXPFile exp;
 	exp.creature = sfc_dump_creature(c);
 	if (!exp.creature) {
@@ -138,6 +158,16 @@ Creature* import_creature(const std::string& file_name, float x, float y, bool d
 	std::filesystem::path path = std::filesystem::is_regular_file(file_name, exists_err) ? std::filesystem::path(file_name) : g_engine_context.paths->find_path(PATH_TYPE_MAIN, file_name);
 	if (path.empty()) {
 		throw Exception(fmt::format("couldn't find {}", file_name));
+	}
+	if (is_c2()) {
+		FileReader in(path);
+		auto* c = C2Export::import_bytes(in.read_to_end(), x, y);
+		fmt::print("INFO [Import] Imported {} from {}\n", c->moniker, file_name);
+		if (delete_file) {
+			std::error_code err; // the file is consumed (C2-EXP-025)
+			std::filesystem::remove(path, err);
+		}
+		return c;
 	}
 	auto exp = sfc::read_exp_v1_file(path.string());
 	if (!exp.creature) {
@@ -192,7 +222,15 @@ Creature* import_creature(const std::string& file_name, float x, float y, bool d
 	}
 	// Rebuild the saved body layout under the imported identity, including after
 	// a clash. Otherwise two different creatures can share one cached sprite file.
-	const auto parts = creature_body_part_sprites_for_saved_gallery(*exp.creature);
+	refresh_creature_sprite_metadata();
+	std::vector<std::string> parts;
+	try {
+		parts = creature_body_part_sprites_for_saved_gallery(*exp.creature, &exp.genome->data);
+	} catch (const Exception& e) {
+		throw Exception(fmt::format("{}. Install this breed's SPR files in {:?} and its ATT files in {:?}, then retry the import. An EXP alone does not install breed artwork.",
+			e.what(), g_engine_context.paths->find_path(PATH_TYPE_MAIN, "Images").string(),
+			g_engine_context.paths->find_path(PATH_TYPE_MAIN, "Body Data").string()));
+	}
 	if (!exp.creature->body->gallery) throw Exception("The export has no body gallery");
 	exp.creature->body->gallery->filename = exp.creature->moniker;
 	if (exp.creature->gallery) exp.creature->gallery->filename = exp.creature->moniker;

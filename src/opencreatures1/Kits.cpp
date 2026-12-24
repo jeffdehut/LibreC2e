@@ -1,5 +1,10 @@
 #include "common/SessionProfile.h"
 #include "Kits.h"
+
+#include "C2Kits.h"
+#include "C2World.h"
+#include "C2Hatchery.h"
+#include "GameVersion.h"
 #include "GameText.h"
 
 #include "GameUI.h"
@@ -86,6 +91,10 @@ enum Kit {
 	KIT_SCORE,
 	KIT_OBSERVATION,
 	KIT_BACKUP,
+	// Creatures 2's own (30-KITS.md)
+	KIT_NEUROSCIENCE,
+	KIT_ECOLOGY,
+	KIT_CHRONICLES,
 	KIT_COUNT
 };
 
@@ -105,7 +114,33 @@ constexpr std::array<KitInfo, KIT_COUNT> KITS = {{
 	{"Score Kit", "Score"},
 	{"Observation Kit", "Observe"},
 	{"Backup and Emergency", "Backup"},
+	{"Neuroscience Kit", "Neuro"},
+	{"Ecology Kit", "Ecology"},
+	{"Chronicles Kit", "Chronicles"},
 }};
+
+// Which kits each game has, and Creatures 2's names for the shared ones (C2-UI-030)
+bool kit_in_game(size_t k) {
+	if (!is_c2()) {
+		return k < KIT_NEUROSCIENCE;
+	}
+	return k != KIT_SCORE && k != KIT_BACKUP;
+}
+
+const char* kit_name(size_t k) {
+	if (is_c2()) {
+		switch (k) {
+			case KIT_INJECTOR: return "Agent Injector";
+			case KIT_FUNERAL: return "Graveyard Kit";
+			default: break;
+		}
+	}
+	return KITS[k].name;
+}
+
+const char* kit_button(size_t k) {
+	return is_c2() && k == KIT_FUNERAL ? "Graveyard" : KITS[k].button;
+}
 
 std::array<bool, KIT_COUNT> s_open{};
 std::array<bool, KIT_COUNT> s_restore_page{};
@@ -236,6 +271,60 @@ const std::vector<std::string>& decision_names() {
 Creature* subject() {
 	auto* obj = g_engine_context.objects->try_get(g_engine_context.world->current_norn);
 	return obj ? obj->as_creature() : nullptr;
+}
+
+// Creatures 2: a kit's button is enabled while all the bits of its condition number hold
+// (C2-UI-034, the numbers of C2-KIT-004): 4 not paused, 8 a world is loaded, 16 a creature is
+// selected and alive, 128 the slot's custom flag (CAOS `game 0 slot`) is set. Tool slots in the
+// shipped registration order.
+int c2_tool_slot(size_t k) {
+	switch (k) {
+		case KIT_HATCHERY: return 0;
+		case KIT_OWNERS: return 1;
+		case KIT_HEALTH: return 2;
+		case KIT_FUNERAL: return 3;
+		case KIT_BREEDERS: return 4;
+		case KIT_SCIENCE: return 5;
+		case KIT_NEUROSCIENCE: return 6;
+		case KIT_OBSERVATION: return 7;
+		case KIT_INJECTOR: return 8;
+		case KIT_CHRONICLES: return 9;
+		case KIT_ECOLOGY: return 11;
+		default: return -1;
+	}
+}
+
+int c2_condition(size_t k) {
+	switch (k) {
+		case KIT_OWNERS:
+		case KIT_HEALTH:
+		case KIT_BREEDERS: return 28;
+		case KIT_SCIENCE:
+		case KIT_NEUROSCIENCE: return 156;
+		case KIT_INJECTOR: return 4;
+		default: return 0;
+	}
+}
+
+bool kit_enabled_now(size_t k) {
+	// debugging: the kits OPENC2_TEST_OPEN_KIT opens are opened even when locked
+	if (!is_c2() || std::getenv("OPENC2_TEST_OPEN_KIT")) {
+		return true;
+	}
+	const int cond = c2_condition(k);
+	if ((cond & 4) && GameUI::paused()) {
+		return false;
+	}
+	if (cond & 16) {
+		auto* c = subject();
+		if (!c || c->dead) {
+			return false;
+		}
+	}
+	if ((cond & 128) && C2World::game_flag(0, c2_tool_slot(k)) == 0) {
+		return false;
+	}
+	return true;
 }
 
 std::string creature_name(const Creature& c) {
@@ -2189,7 +2278,252 @@ void lc_designer_page() {
 	ImGui::EndChild();
 }
 
+// Creatures 2's classic Hatchery (C2-EGG-060 to 068, C2-EGG-076): the 320 x 275 picture with up to
+// 16 eggs from the Hatchery's own Omelette.s16, each standing at its place, back to front, with a
+// shadow and four foreground pieces over them. The pointer is over an egg where the egg's own
+// pixels are (the nearest egg wins); a touched egg shakes for ten repaints; the front-most one
+// shows its sex marker above it and its description below. A double click hatches it (not
+// while paused) and closes the Hatchery. With every egg used, "Run out of eggs!" offers
+// Emergency Resupply or the Advanced Editor.
+void draw_c2_hatchery_picture(std::vector<C2Hatchery::Egg>& eggs, uint64_t& generation) {
+	static const char* OMELETTE = "Applet Data/Omelette.s16";
+	// each place is the egg's bottom centre
+	static const ImVec2 PLACES[16] = {{90, 178}, {113, 180}, {148, 196}, {177, 200}, {202, 188}, {230, 194}, {115, 223}, {153, 154},
+		{192, 219}, {229, 172}, {95, 211}, {158, 181}, {135, 217}, {190, 166}, {213, 210}, {124, 157}};
+	static const int BACK_TO_FRONT[16] = {7, 15, 13, 9, 0, 1, 11, 4, 5, 2, 3, 14, 10, 12, 8, 6};
+	static int shake[16] = {};
+	static ImVec2 jiggle[16];
+	static double last_repaint = 0;
+
+	const ImVec2 origin = ImGui::GetCursorScreenPos();
+	auto* draw = ImGui::GetWindowDrawList();
+	if (const auto* picture = UIImages::bitmap("Applet Data/Hatchery.bmp")) {
+		UIImages::draw_bitmap(draw, picture, origin, 1.0f);
+	}
+	ImGui::InvisibleButton("##hatchery", ImVec2(320, 275));
+	const bool over_window = ImGui::IsItemHovered();
+	const ImVec2 after = ImGui::GetCursorScreenPos();
+
+	auto frame_of = [&](size_t slot) { return static_cast<int32_t>(eggs[slot].picture % 17); };
+	auto top_left = [&](size_t slot, const UIImages::Bitmap* f) {
+		return ImVec2(PLACES[slot].x - static_cast<float>(f->width / 2), PLACES[slot].y - static_cast<float>(f->height));
+	};
+	const size_t shown = std::min<size_t>(eggs.size(), 16);
+	// the eggs under the pointer, by their own pixels; the nearest (largest y) is the one
+	ImVec2 mouse(ImGui::GetIO().MousePos.x - origin.x, ImGui::GetIO().MousePos.y - origin.y);
+	bool pointer_in = over_window;
+	// testing: OPENC2_TEST_HATCHERY_POINT="x,y" puts the pointer there on the picture
+	if (const char* point = std::getenv("OPENC2_TEST_HATCHERY_POINT")) {
+		pointer_in = std::sscanf(point, "%f,%f", &mouse.x, &mouse.y) == 2;
+	}
+	int front = -1;
+	if (pointer_in) {
+		for (int slot : BACK_TO_FRONT) {
+			const auto s = static_cast<size_t>(slot);
+			if (s >= shown || eggs[s].used) continue;
+			const auto* f = UIImages::bitmap_frame(OMELETTE, frame_of(s), true);
+			if (!f) continue;
+			const ImVec2 at = top_left(s, f);
+			if (UIImages::frame_solid_at(OMELETTE, frame_of(s), true, static_cast<int32_t>(std::floor(mouse.x - at.x)), static_cast<int32_t>(std::floor(mouse.y - at.y)))) {
+				front = slot; // later in the order is nearer
+				if (shake[s] == 0) shake[s] = 10;
+			}
+		}
+	}
+	// repaints every 0.1 s, not while paused: the shakes move on
+	const double now = ImGui::GetTime();
+	const bool repaint = !GameUI::paused() && now - last_repaint >= 0.1;
+	if (repaint) {
+		last_repaint = now;
+		for (size_t s = 0; s < 16; ++s) {
+			if (shake[s] > 0) {
+				shake[s]--;
+				jiggle[s] = shake[s] > 0 ? ImVec2(static_cast<float>(rand_int32(-1, 1)), static_cast<float>(rand_int32(-1, 1))) : ImVec2(0, 0);
+			}
+		}
+	}
+	auto blit = [&](int32_t frame, ImVec2 at, int alpha) {
+		if (const auto* f = UIImages::bitmap_frame(OMELETTE, frame, true)) {
+			const ImVec2 a(origin.x + at.x, origin.y + at.y);
+			draw->AddImage(f->texture, a, ImVec2(a.x + static_cast<float>(f->width), a.y + static_cast<float>(f->height)), ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, alpha));
+		}
+	};
+	// shadows, then the eggs back to front
+	for (int slot : BACK_TO_FRONT) {
+		const auto s = static_cast<size_t>(slot);
+		if (s >= shown || eggs[s].used) continue;
+		if (const auto* shadow = UIImages::bitmap_frame(OMELETTE, 17, true)) {
+			blit(17, ImVec2(PLACES[s].x + 8 - static_cast<float>(shadow->width / 2) + jiggle[s].x, PLACES[s].y - static_cast<float>(shadow->height / 2) + jiggle[s].y), 64);
+		}
+	}
+	size_t available = 0;
+	for (int slot : BACK_TO_FRONT) {
+		const auto s = static_cast<size_t>(slot);
+		if (s >= shown || eggs[s].used) continue;
+		available++;
+		if (const auto* f = UIImages::bitmap_frame(OMELETTE, frame_of(s), true)) {
+			const ImVec2 at = top_left(s, f);
+			blit(frame_of(s), ImVec2(at.x + jiggle[s].x, at.y + jiggle[s].y), 255);
+		}
+	}
+	// the foreground pieces over the eggs' lower parts
+	blit(20, ImVec2(150, 93), 255);
+	blit(18, ImVec2(75, 176), 128);
+	blit(21, ImVec2(141, 177), 255);
+	blit(19, ImVec2(181, 162), 128);
+	if (front >= 0) {
+		const auto s = static_cast<size_t>(front);
+		const auto& egg = eggs[s];
+		// the sex marker, 16 frames at 0.1 s, standing on the egg's top
+		const int base = egg.sex == 1 ? 54 : egg.sex == 2 ? 38 : 22;
+		const int marker = base + static_cast<int>(now * 10) % 16;
+		const auto* f = UIImages::bitmap_frame(OMELETTE, frame_of(s), true);
+		const auto* m = UIImages::bitmap_frame(OMELETTE, marker, true);
+		if (f && m) {
+			blit(marker, ImVec2(PLACES[s].x - static_cast<float>(m->width / 2), PLACES[s].y - static_cast<float>(f->height) - static_cast<float>(m->height)), 255);
+		}
+		// the description, wrapped and centred in x 10 to 310, its last line ending at y 265,
+		// white with a black outline
+		const std::string text = egg.description.empty() ? "No Description provided" : egg.description;
+		std::vector<std::string> lines;
+		const char* p = text.c_str();
+		const char* text_end = p + text.size();
+		while (p < text_end) {
+			const char* wrap = ImGui::GetFont()->CalcWordWrapPositionA(1.0f, p, text_end, 300);
+			if (wrap == p) ++wrap;
+			lines.emplace_back(p, wrap);
+			p = wrap;
+			while (p < text_end && *p == ' ') ++p;
+		}
+		const float line_h = ImGui::GetTextLineHeight();
+		float y = origin.y + 265 - line_h * static_cast<float>(lines.size());
+		for (const auto& line : lines) {
+			const float w = ImGui::CalcTextSize(line.c_str()).x;
+			const float x = origin.x + 160 - w / 2;
+			for (int dx = -1; dx <= 1; ++dx) {
+				for (int dy = -1; dy <= 1; ++dy) {
+					if (dx || dy) draw->AddText(ImVec2(x + static_cast<float>(dx), y + static_cast<float>(dy)), IM_COL32(0, 0, 0, 255), line.c_str());
+				}
+			}
+			draw->AddText(ImVec2(x, y), IM_COL32(255, 255, 255, 255), line.c_str());
+			y += line_h;
+		}
+		if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !GameUI::paused()) {
+			C2Hatchery::hatch(egg, front);
+			generation = ~0ull;
+			s_open[KIT_HATCHERY] = false;
+		}
+	}
+	for (size_t i = 16; i < eggs.size(); ++i) {
+		available += eggs[i].used ? 0 : 1;
+	}
+	ImGui::SetCursorScreenPos(after);
+	static bool advanced = false;
+	if (available == 0 && !advanced) {
+		ImGui::OpenPopup("Run out of eggs!");
+	}
+	if (ImGui::BeginPopupModal("Run out of eggs!", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+		ImGui::TextUnformatted((GameText::line(GameText::Original{43, 0xae404f7447b82b14ull}, "There are no eggs left: Emergency Resupply brings more.") + "\n" + GameText::line(GameText::Original{30, 0x0ece5678dbf51526ull}, "Look after the next ones!")).c_str());
+		if (ImGui::Button("Emergency Resupply")) {
+			C2Hatchery::restock();
+			generation = ~0ull;
+			ImGui::CloseCurrentPopup();
+		}
+		ImGui::SameLine();
+		if (ImGui::Button("Advanced Editor")) {
+			advanced = true;
+			ImGui::CloseCurrentPopup();
+		}
+		ImGui::EndPopup();
+	}
+	if (advanced) {
+		ImGui::OpenPopup("Advanced Hatchery");
+	}
+	if (ImGui::BeginPopupModal("Advanced Hatchery", &advanced, ImGuiWindowFlags_AlwaysAutoResize)) {
+		ImGui::Text("%zu eggs in the hatchery", eggs.size());
+		ImGui::BeginChild("##alleggs", ImVec2(280, 180), true);
+		for (size_t i = 0; i < eggs.size(); ++i) {
+			bool on = !eggs[i].used;
+			ImGui::PushID(static_cast<int>(i));
+			if (ImGui::Checkbox((eggs[i].description.empty() ? eggs[i].file.filename().string() : eggs[i].description).c_str(), &on)) {
+				C2Hatchery::set_used(eggs[i], !on);
+				generation = ~0ull;
+			}
+			ImGui::PopID();
+		}
+		ImGui::EndChild();
+		ImGui::EndPopup();
+	}
+}
+
+// Creatures 2: the egg files, one to hatch, and then it closes (C2-EGG-063)
+void draw_c2_hatchery() {
+	static std::vector<C2Hatchery::Egg> eggs;
+	static uint64_t generation = ~0ull;
+	if (generation != g_engine_context.generation()) {
+		eggs = C2Hatchery::eggs();
+		generation = g_engine_context.generation();
+	}
+	if (UIStyle::classic()) {
+		draw_c2_hatchery_picture(eggs, generation);
+		return;
+	}
+	if (eggs.empty()) {
+		ImGui::TextUnformatted("There are no egg files in the Eggs folder.");
+		return;
+	}
+	const size_t available = static_cast<size_t>(std::count_if(eggs.begin(), eggs.end(), [](const auto& egg) { return !egg.used; }));
+	if (available == 0) {
+		// C2-EGG-066
+		ImGui::TextUnformatted("Run out of eggs! All the eggs are used up.");
+		if (ImGui::Button("Emergency resupply")) {
+			C2Hatchery::restock();
+			generation = ~0ull;
+		}
+	} else {
+		ImGui::TextUnformatted("Choose an egg. It will land by the incubator.");
+	}
+	ImGui::Separator();
+	const auto label = [](const C2Hatchery::Egg& egg) {
+		const char* sex = egg.sex == 1 ? "male" : egg.sex == 2 ? "female" : "either";
+		return fmt::format("{} ({})", egg.description.empty() ? egg.file.filename().string() : egg.description, sex);
+	};
+	int32_t shown = 0;
+	for (size_t i = 0; i < eggs.size() && shown < 16; ++i) {
+		const auto& egg = eggs[i];
+		if (egg.used) {
+			continue;
+		}
+		ImGui::PushID(static_cast<int>(i));
+		if (ImGui::Button("Hatch")) {
+			C2Hatchery::hatch(egg, shown);
+			generation = ~0ull;
+			s_open[KIT_HATCHERY] = false;
+		}
+		ImGui::SameLine();
+		ImGui::TextUnformatted(label(egg).c_str());
+		ImGui::PopID();
+		shown++;
+	}
+	// C2-EGG-068
+	if (ImGui::CollapsingHeader(fmt::format("All {} eggs###all", eggs.size()).c_str())) {
+		for (size_t i = 0; i < eggs.size(); ++i) {
+			bool on = !eggs[i].used;
+			ImGui::PushID(static_cast<int>(i));
+			if (ImGui::Checkbox(label(eggs[i]).c_str(), &on)) {
+				C2Hatchery::set_used(eggs[i], !on);
+				generation = ~0ull;
+			}
+			ImGui::PopID();
+		}
+	}
+}
+
 void draw_hatchery_kit() {
+	if (is_c2()) {
+		draw_c2_hatchery();
+		return;
+	}
 	if (!lc_look()) {
 		draw_hatchery();
 		return;
@@ -2249,6 +2583,9 @@ void save_graves() {
 void record_deaths() {
 	// The Funeral Kit learns of deaths from death row (Q31). Dead creatures still in the
 	// world are recorded too, in case no script takes them off the event list.
+	if (is_c2()) {
+		return; // Creatures 2's Graveyard Kit reads the registers (C2-HIST-080)
+	}
 	if (!s_graves_loaded) {
 		load_graves();
 	}
@@ -3026,7 +3363,7 @@ void draw_backup_kit() {
 		ImGui::TextUnformatted((GameText::line(GameText::Original{45, 0xe4e4784b228d4e31ull}, "Every creature in this world will be lost.") + " Are you sure?").c_str());
 		if (ImGui::Button("OK", ImVec2(100, 0))) {
 			// a fresh copy of Eden, saved under the current world's name
-			GameUI::request_world_load("Eden.sfc", name);
+			GameUI::request_world_load(is_c2() ? "World.sfc" : "Eden.sfc", name);
 			s_backup_message = "A new world has begun.";
 			ImGui::CloseCurrentPopup();
 		}
@@ -3412,6 +3749,22 @@ void draw_injector_kit() {
 }
 
 void draw_kit(Kit kit) {
+	if (is_c2()) {
+		switch (kit) {
+			case KIT_OWNERS: C2Kits::draw_owner(); return;
+			case KIT_HEALTH: C2Kits::draw_health(); return;
+			case KIT_SCIENCE: C2Kits::draw_science(); return;
+			case KIT_BREEDERS: C2Kits::draw_breeders(); return;
+			case KIT_HATCHERY: draw_hatchery_kit(); return;
+			case KIT_INJECTOR: C2Kits::draw_injector(); return;
+			case KIT_FUNERAL: C2Kits::draw_graveyard(); return;
+			case KIT_OBSERVATION: C2Kits::draw_observation(); return;
+			case KIT_NEUROSCIENCE: C2Kits::draw_neuroscience(); return;
+			case KIT_ECOLOGY: C2Kits::draw_ecology(); return;
+			case KIT_CHRONICLES: C2Kits::draw_chronicles(); return;
+			default: return;
+		}
+	}
 	switch (kit) {
 		case KIT_OWNERS: draw_owners_kit(); break;
 		case KIT_HEALTH: draw_health_kit(); break;
@@ -3423,35 +3776,65 @@ void draw_kit(Kit kit) {
 		case KIT_SCORE: draw_score_kit(); break;
 		case KIT_OBSERVATION: draw_observation_kit(); break;
 		case KIT_BACKUP: draw_backup_kit(); break;
-		case KIT_COUNT: break;
+		default: break;
 	}
     if (!s_kit_error.empty()) ImGui::TextWrapped("%s", s_kit_error.c_str());
 }
 
 } // namespace
 
+namespace {
+bool panes_on();
+}
+
 void draw_menu_items() {
-	for (size_t k = 0; k < KIT_COUNT; ++k) {
-		ImGui::MenuItem(KITS[k].name, nullptr, &s_open[k], Wolfling::kit_allowed(KITS[k].button));
+	// Creatures 2's Tools menu: the Hatchery, then the kits in the order they were registered
+	// (C2-UI-017, C2-KIT-004)
+	static const size_t C2_ORDER[] = {KIT_HATCHERY, KIT_OWNERS, KIT_HEALTH, KIT_FUNERAL, KIT_BREEDERS, KIT_SCIENCE, KIT_NEUROSCIENCE, KIT_OBSERVATION, KIT_INJECTOR, KIT_CHRONICLES, KIT_ECOLOGY};
+	std::vector<size_t> order;
+	if (is_c2()) {
+		order.assign(std::begin(C2_ORDER), std::end(C2_ORDER));
+	} else {
+		for (size_t k = 0; k < KIT_COUNT; ++k) {
+			order.push_back(k);
+		}
+	}
+	for (size_t k : order) {
+		if (!kit_in_game(k)) {
+			continue;
+		}
+		if (panes_on()) {
+			// the modern layout shows kits as panes, not windows
+			if (ImGui::MenuItem(kit_name(k), nullptr, is_open(KITS[k].button), Wolfling::kit_allowed(KITS[k].button))) {
+				toggle(KITS[k].button);
+			}
+			continue;
+		}
+		ImGui::MenuItem(kit_name(k), nullptr, &s_open[k], Wolfling::kit_allowed(KITS[k].button) && (s_open[k] || kit_enabled_now(k)));
 	}
 }
 
 void draw_toolbar_buttons() {
 	for (size_t k = 0; k < KIT_COUNT; ++k) {
-		if (ImGui::GetContentRegionAvail().x < ImGui::CalcTextSize(KITS[k].button).x + ImGui::GetStyle().FramePadding.x * 2) {
+		if (!kit_in_game(k)) {
+			continue;
+		}
+		if (ImGui::GetContentRegionAvail().x < ImGui::CalcTextSize(kit_button(k)).x + ImGui::GetStyle().FramePadding.x * 2) {
 			ImGui::NewLine();
 		}
         const bool was_open = s_open[k];
 		if (was_open) {
 			ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
 		}
-		if (ImGui::Button(KITS[k].button)) {
+		ImGui::BeginDisabled(!s_open[k] && !kit_enabled_now(k));
+		if (ImGui::Button(kit_button(k))) {
 			s_open[k] = !s_open[k];
 		}
+		ImGui::EndDisabled();
 		if (was_open) {
 			ImGui::PopStyleColor();
 		}
-		ImGui::SetItemTooltip("%s", KITS[k].name);
+		ImGui::SetItemTooltip("%s", kit_name(k));
 		ImGui::SameLine();
 	}
 }
@@ -3475,7 +3858,7 @@ void draw_windows() {
 	lc_run_repeat(); // a repeating injection keeps going with the kit closed
 	// a strict or relaxed wolfling run allows only the kits that look
 	for (size_t k = 0; k < KIT_COUNT; ++k) {
-		if (s_open[k] && !Wolfling::kit_allowed(KITS[k].button)) {
+		if (s_open[k] && (!Wolfling::kit_allowed(KITS[k].button) || !kit_in_game(k))) {
 			s_open[k] = false;
 		}
 	}
@@ -3489,6 +3872,7 @@ void draw_windows() {
 		}
 	} end_frame;
 	static std::array<bool, KIT_COUNT> was_open{};
+	static std::array<bool, KIT_COUNT> was_open_before{}; // its window placed this opening
 	for (size_t k = 0; k < KIT_COUNT; ++k) {
 		if (s_open[k] && !was_open[k] && k == KIT_HATCHERY) {
 			s_eggs.clear(); // read the record again: an empty one (xxxxxx) gives six new eggs
@@ -3499,6 +3883,7 @@ void draw_windows() {
 			s_hatchery.hovered = -1;
 		}
         if (s_open[k] && !was_open[k]) s_restore_page[k] = true;
+		if (!s_open[k]) was_open_before[k] = false;
 		was_open[k] = s_open[k];
         s_current_kit = k;
         s_page_index = 0;
@@ -3506,27 +3891,96 @@ void draw_windows() {
 			continue;
 		}
 		// the Hatchery fits its picture; the other kits start at a comfortable size
-		const bool fits_picture = k == KIT_HATCHERY && !lc_look(); // LibreCreatures' has a Designer page too
+		// (Creatures 2's classic Hatchery is its 320 x 275 picture, C2-EGG-060)
+		const bool fits_picture = k == KIT_HATCHERY && (is_c2() ? UIStyle::classic() : !lc_look()); // LibreCreatures' has a Designer page too
 		if (UIStyle::classic()) {
 			// a window of its own, as the original's kits are separate programs (batch 6,
 			// Q11), titled "Kit name - creature name"
 			auto* subject = g_engine_context.objects->try_get(g_engine_context.world->current_norn);
 			auto* c = subject ? subject->as_creature() : nullptr;
-			std::string title = KITS[k].name;
+			std::string title = kit_name(k);
 			if (k != KIT_HATCHERY && k != KIT_BACKUP) {
 				title += " - " + (c ? (c->history_name.empty() || c->history_name == "<Un Named>" ? c->moniker : c->history_name) : std::string());
 			}
             bool on_top = s_preferences.get("top." + std::string(KITS[k].button), 0) != 0;
+			const std::string place_key = "place." + std::string(KITS[k].button);
+			const bool c2_menus = is_c2() && k != KIT_HATCHERY; // the ten tabbed kits (C2-KIT-002)
+			if (is_c2() && !was_open_before[k]) {
+				// it opens where it was when it last closed (C2-KIT-003)
+				const int saved = s_preferences.get(place_key, -1);
+				if (saved >= 0) {
+					KitWindows::place(static_cast<int>(k), saved >> 16, saved & 0xffff);
+				}
+			}
+			was_open_before[k] = true;
 			// the Hatchery's 320 x 240 scene and the window's padding
-			KitWindows::show(static_cast<int>(k), title, &s_open[k], on_top, fits_picture ? 336 : 0, fits_picture ? 320 : 0, [&] {
+			const int fixed_w = fits_picture ? 336 : 0, fixed_h = fits_picture ? (is_c2() ? 291 : 320) : 0;
+			KitWindows::show(static_cast<int>(k), title, &s_open[k], on_top, fixed_w, fixed_h, [&] {
+				if (c2_menus && ImGui::BeginMenuBar()) {
+					// the ten tabbed kits' menu bar (C2-KIT-002): File, Window, Help
+					static bool about = false;
+					if (ImGui::BeginMenu("File")) {
+						ImGui::MenuItem("Print", nullptr, false, false);
+						ImGui::MenuItem("Print Setup...", nullptr, false, false);
+						ImGui::Separator();
+						if (ImGui::MenuItem("Exit")) {
+							s_open[k] = false;
+						}
+						ImGui::EndMenu();
+					}
+					if (ImGui::BeginMenu("Window")) {
+						if (ImGui::MenuItem("Keep on top", nullptr, &on_top)) {
+							save_preference("top." + std::string(KITS[k].button), on_top);
+						}
+						if (ImGui::MenuItem("Hide")) {
+							KitWindows::hide(static_cast<int>(k));
+						}
+						ImGui::EndMenu();
+					}
+					if (ImGui::BeginMenu("Help")) {
+						const std::string page = g_engine_context.paths->find_path(PATH_TYPE_MAIN, std::string("HTML PAGES/") + kit_name(k) + ".html").string();
+						if (ImGui::MenuItem("Help", nullptr, false, !page.empty())) {
+							SDL_OpenURL(("file://" + page).c_str());
+						}
+						if (ImGui::MenuItem("About")) {
+							about = true;
+						}
+						ImGui::EndMenu();
+					}
+					ImGui::EndMenuBar();
+					if (about) {
+						ImGui::OpenPopup("About##kit");
+						about = false;
+					}
+					if (ImGui::BeginPopupModal("About##kit", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+						ImGui::TextUnformatted(kit_name(k));
+						ImGui::TextUnformatted(k == KIT_INJECTOR ? "(Build 39-xp - Release - 2 Mar 2004)" : "(Build 39-xp - Release - 29 Feb 2004)");
+						if (k == KIT_INJECTOR) {
+							ImGui::TextUnformatted("using zlib 1.1.3");
+						}
+						if (ImGui::Button("OK")) {
+							ImGui::CloseCurrentPopup();
+						}
+						ImGui::EndPopup();
+					}
+				}
 				draw_kit(static_cast<Kit>(k));
                 if (!s_kit_error.empty()) ImGui::TextWrapped("%s", s_kit_error.c_str());
-				if (!fits_picture) {
+				if (!fits_picture && !is_c2()) {
 					ImGui::Separator();
 					if (ImGui::Checkbox(GameText::line(GameText::Original{26, 0xb6d685cb9e6a5bacull}, "Keep this window on top").c_str(), &on_top))
                         save_preference("top." + std::string(KITS[k].button), on_top);
 				}
-			});
+			}, c2_menus);
+			if (is_c2()) {
+				int x = 0, y = 0;
+				if (KitWindows::where(static_cast<int>(k), x, y) && x >= 0 && y >= 0) {
+					const int packed = (std::min(x, 0x7fff) << 16) | std::min(y, 0xffff);
+					if (s_preferences.get(place_key, -1) != packed) {
+						save_preference(place_key, packed);
+					}
+				}
+			}
 			continue;
 		}
 		if (s_tabbed) {
@@ -3537,7 +3991,7 @@ void draw_windows() {
 			ImGui::SetNextWindowSize(ImVec2(420, 360), ImGuiCond_FirstUseEver);
 		}
 		ImGui::SetNextWindowPos(ImVec2(40.f + 24.f * static_cast<float>(k), 40.f + 16.f * static_cast<float>(k)), ImGuiCond_FirstUseEver);
-		if (ImGui::Begin(KITS[k].name, &s_open[k], fits_picture ? ImGuiWindowFlags_AlwaysAutoResize : 0)) {
+		if (ImGui::Begin(fmt::format("{}###kit{}", kit_name(k), k).c_str(), &s_open[k], fits_picture ? ImGuiWindowFlags_AlwaysAutoResize : 0)) {
             UIStyle::window_shadow();
             bool top = s_preferences.get("top." + std::string(KITS[k].button), 0) != 0;
             if (ImGui::Checkbox(GameText::line(GameText::Original{26, 0xb6d685cb9e6a5bacull}, "Keep this window on top").c_str(), &top)) save_preference("top." + std::string(KITS[k].button), top);
@@ -3573,6 +4027,20 @@ const PaneInfo& pane_info(Pane pane) {
 	static const PaneInfo lab{"Lab", {{"Chemistry", KIT_SCIENCE}, {"Brain", KIT_SCIENCE}, {"Decisions", KIT_SCIENCE}, {"Genes", KIT_SCIENCE}, {"Injections", KIT_SCIENCE}}};
 	static const PaneInfo objects{"Objects", {{"Hatchery", KIT_HATCHERY}, {"Designer", KIT_HATCHERY}, {"Add-ons", KIT_INJECTOR}, {"Analysis", KIT_INJECTOR}, {"Herbs", KIT_HEALTH}}};
 	static const PaneInfo records{"Records", {{"Population", KIT_OBSERVATION}, {"Map", KIT_OBSERVATION}, {"Deaths", KIT_FUNERAL}, {"Graveyard", KIT_FUNERAL}, {"World", KIT_SCORE}}};
+	// Creatures 2's: each section is one of its kits, whole (C2Kits)
+	static const PaneInfo c2_norn{"Norn", {{"Owner", KIT_OWNERS}, {"Health", KIT_HEALTH}, {"Breeding", KIT_BREEDERS}}};
+	static const PaneInfo c2_lab{"Lab", {{"Science", KIT_SCIENCE}, {"Brain", KIT_NEUROSCIENCE}}};
+	static const PaneInfo c2_objects{"Objects", {{"Hatchery", KIT_HATCHERY}, {"Agents", KIT_INJECTOR}}};
+	static const PaneInfo c2_records{"Records", {{"Population", KIT_OBSERVATION}, {"Map", KIT_ECOLOGY}, {"Graveyard", KIT_FUNERAL}, {"Chronicles", KIT_CHRONICLES}}};
+	if (is_c2()) {
+		switch (pane) {
+			case Pane::Norn: return c2_norn;
+			case Pane::Lab: return c2_lab;
+			case Pane::Objects: return c2_objects;
+			case Pane::Records: return c2_records;
+			default: return none;
+		}
+	}
 	switch (pane) {
 		case Pane::Norn: return norn;
 		case Pane::Lab: return lab;
@@ -3587,11 +4055,26 @@ int s_section = 0;
 
 bool section_allowed(Pane pane, int section) {
 	const auto& info = pane_info(pane);
-	return section >= 0 && section < static_cast<int>(info.sections.size()) && Wolfling::kit_allowed(KITS[info.sections[static_cast<size_t>(section)].kit].button);
+	if (section < 0 || section >= static_cast<int>(info.sections.size())) {
+		return false;
+	}
+	const size_t kit = info.sections[static_cast<size_t>(section)].kit;
+	return Wolfling::kit_allowed(KITS[kit].button);
 }
 
 // where each kit's pages went (the Tools menu and Kits::toggle still open kits by name)
 std::pair<Pane, int> pane_for_kit(size_t kit) {
+	if (is_c2()) {
+		for (const Pane pane : {Pane::Norn, Pane::Lab, Pane::Objects, Pane::Records}) {
+			const auto& sections = pane_info(pane).sections;
+			for (size_t i = 0; i < sections.size(); ++i) {
+				if (sections[i].kit == kit) {
+					return {pane, static_cast<int>(i)};
+				}
+			}
+		}
+		return {Pane::None, 0};
+	}
 	switch (kit) {
 		case KIT_OWNERS: return {Pane::Norn, 0};
 		case KIT_HEALTH: return {Pane::Norn, 1};
@@ -3869,6 +4352,20 @@ void records_world() {
 }
 
 void draw_section(Pane pane, int section) {
+	if (is_c2()) {
+		const auto& sections = pane_info(pane).sections;
+		if (section >= 0 && static_cast<size_t>(section) < sections.size()) {
+			const Kit kit = sections[static_cast<size_t>(section)].kit;
+			if (c2_condition(kit) & 128 && C2World::game_flag(0, c2_tool_slot(kit)) == 0) {
+				// the kit's power-up hasn't been found (C2-KIT-012)
+				ImGui::Spacing();
+				ImGui::TextWrapped(kit == KIT_SCIENCE ? "You need to find the Science Kit item." : "You need to find the Neuroscience Kit item.");
+				return;
+			}
+			draw_kit(kit);
+		}
+		return;
+	}
 	// LibreCreatures' pages, with our facelift
 	s_lc_in_pane = true;
 	struct Done {
@@ -4137,6 +4634,9 @@ const c1cobfile* cached_cob(const std::string& key) {
 } // namespace
 
 std::vector<QuickItem> injector_items(bool objects_only) {
+	if (is_c2()) {
+		return C2Kits::agent_items("Objects");
+	}
 	std::vector<QuickItem> items;
 	for (const auto& file : list_injectable_cobs()) {
 		// removers (.rcb) take objects away: not something to give
@@ -4168,6 +4668,9 @@ std::vector<QuickItem> injector_items(bool objects_only) {
 }
 
 std::vector<QuickItem> shop_items(bool breeding) {
+	if (is_c2()) {
+		return C2Kits::agent_items(breeding ? "Applet Data/Aphrodisiacs" : "Applet Data/Medicine");
+	}
 	std::vector<QuickItem> items;
 	const std::string file = breeding ? "Aphro" : "Health";
 	auto stock = KitStock::load(file);
@@ -4191,6 +4694,9 @@ std::vector<QuickItem> shop_items(bool breeding) {
 }
 
 bool add_item(const QuickItem& item) {
+	if (is_c2()) {
+		return C2Kits::add_agent(item.key, s_kit_error);
+	}
 	try {
 		if (item.key.rfind("cob:", 0) == 0) {
 			inject_cob(item.key.substr(4));
@@ -4220,17 +4726,47 @@ bool add_item(const QuickItem& item) {
 }
 
 const std::vector<std::string>& injection_names() {
-	return injection_mixtures();
+	return is_c2() ? C2Kits::mixture_names() : injection_mixtures();
 }
 
 void inject(Creature& creature, size_t mixture, int dose) {
+	if (is_c2()) {
+		C2Kits::inject_mixture(creature, mixture, dose);
+		return;
+	}
 	inject_mixture_into(creature, mixture, dose);
+}
+
+bool kit_enabled(const std::string& name) {
+	for (size_t k = 0; k < KIT_COUNT; ++k) {
+		if (name == KITS[k].button) {
+			return kit_in_game(k) && Wolfling::kit_allowed(name) && kit_enabled_now(k);
+		}
+	}
+	return false;
+}
+
+KitPreferences& preferences() {
+	return s_preferences;
+}
+
+void open_or_raise(const std::string& name) {
+	// a tool button starts the kit, or brings it to the front if it is running (C2-UI-030)
+	for (size_t k = 0; k < KIT_COUNT; ++k) {
+		if (name == KITS[k].button && kit_in_game(k) && s_open[k] && !panes_on()) {
+			KitWindows::raise(static_cast<int>(k));
+			return;
+		}
+	}
+	if (!is_open(name)) {
+		toggle(name);
+	}
 }
 
 void toggle(const std::string& name) {
 	if (panes_on()) {
 		for (size_t k = 0; k < KIT_COUNT; ++k) {
-			if (name == KITS[k].button && Wolfling::kit_allowed(name)) {
+			if (name == KITS[k].button && kit_in_game(k) && Wolfling::kit_allowed(name)) {
 				auto [pane, section] = pane_for_kit(k);
 				open_pane(pane, section);
 			}
@@ -4238,7 +4774,7 @@ void toggle(const std::string& name) {
 		return;
 	}
 	for (size_t k = 0; k < KIT_COUNT; ++k) {
-		if (name == KITS[k].button && (s_open[k] || Wolfling::kit_allowed(name))) {
+		if (name == KITS[k].button && kit_in_game(k) && (s_open[k] || (Wolfling::kit_allowed(name) && kit_enabled_now(k)))) {
 			s_open[k] = !s_open[k];
 		}
 	}
@@ -4273,7 +4809,7 @@ std::string decision_name(int32_t decision) {
 
 void open_for_testing(const std::string& names) {
 	for (size_t k = 0; k < KIT_COUNT; ++k) {
-		if (names == "all" || names.find(KITS[k].button) != std::string::npos) {
+		if (kit_in_game(k) && (names == "all" || names.find(KITS[k].button) != std::string::npos)) {
 			s_open[k] = true;
 		}
 	}
@@ -4304,6 +4840,18 @@ void world_changed() {
     s_graves_dirty = false;
 	s_graves.clear();
 	s_buried.clear();
+}
+
+// for the Creatures 2 kits (C2Kits): a page that the kit remembers between openings, and the
+// kit's cover picture as its first page in the classic interface (C2-KIT-002, 003)
+bool page(const char* label) {
+	return begin_page(label);
+}
+
+void cover(const char* bitmap_name) {
+	if (UIStyle::classic()) {
+		cover_tab(bitmap_name);
+	}
 }
 
 } // namespace Kits
